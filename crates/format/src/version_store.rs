@@ -194,7 +194,7 @@ pub(crate) fn write_stored_bytes<W: Write + Seek>(writer: &mut ZipWriter<W>, nam
 
 pub(crate) fn write_image_stream<W: Write + Seek>(writer: &mut ZipWriter<W>, name: &str, img: &ImageData) -> Result<(), FormatError> {
     writer.start_file(name, stored_options(true)).map_err(io_err)?;
-    match img.stream_to(writer).map_err(io_err)? {
+    match img.stream_complete(writer).map_err(io_err)? {
         true => Ok(()),
         false => Err(FormatError::Io(format!("{name}: image data unavailable in backing archive"))),
     }

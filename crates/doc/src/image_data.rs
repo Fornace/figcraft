@@ -20,6 +20,13 @@ pub trait ImageLoader: Send + Sync + std::fmt::Debug {
     /// store's LRU cache. Returns `Ok(true)` if the member was streamed, `Ok(false)` if absent.
     fn stream_to(&self, key: &str, out: &mut dyn Write) -> std::io::Result<bool>;
 
+    /// Like [`stream_to`](Self::stream_to) for a writer that needs the whole image (a save or an
+    /// export): a store whose bytes arrive from elsewhere waits for them here. Never called on a
+    /// thread that draws.
+    fn stream_complete(&self, key: &str, out: &mut dyn Write) -> std::io::Result<bool> {
+        self.stream_to(key, out)
+    }
+
     /// Path of the on-disk file backing this store, when it is backed by a file.
     fn source_path(&self) -> Option<&Path> {
         None
@@ -181,6 +188,18 @@ impl ImageData {
                 Ok(true)
             }
             ImageSource::Lazy { key, loader, .. } => loader.stream_to(key, out),
+        }
+    }
+
+    /// [`stream_to`](Self::stream_to) for a save or export, which needs every byte: an image still
+    /// on its way from a collaboration server is waited for.
+    pub fn stream_complete(&self, out: &mut dyn Write) -> std::io::Result<bool> {
+        match &self.source {
+            ImageSource::InMemory(b) => {
+                out.write_all(b)?;
+                Ok(true)
+            }
+            ImageSource::Lazy { key, loader, .. } => loader.stream_complete(key, out),
         }
     }
 

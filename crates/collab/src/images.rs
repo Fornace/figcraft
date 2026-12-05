@@ -48,6 +48,8 @@ impl Home {
 const KEPT_BYTES: usize = 256 << 20;
 /// Image requests out at once on one connection.
 pub const IN_FLIGHT: usize = 4;
+/// How long a save waits for an image while nothing at all arrives from the server.
+const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A joined client's copy of the server's image store: what was fetched lately, and the keys
 /// something asked for that aren't here yet. The transport sends the wanted keys to the server
@@ -70,8 +72,8 @@ struct RemoteState {
     kept: usize,
     wanted: BTreeSet<String>,
     asked: BTreeSet<String>,
-    /// A native save or export is waiting on bytes: loads block until they arrive.
-    blocking: bool,
+    /// Keys the server answered it has no bytes for.
+    missing: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Remote {
@@ -141,8 +143,11 @@ impl Remote {
         let more = {
             let mut s = self.lock();
             s.asked.remove(key);
-            if let Some(b) = bytes {
-                Self::insert(&mut s, key, Arc::new(b));
+            match bytes {
+                Some(b) => Self::insert(&mut s, key, Arc::new(b)),
+                None => {
+                    s.missing.insert(key.to_string());
+                }
             }
             !s.wanted.is_empty()
         };
@@ -170,12 +175,6 @@ impl Remote {
             }
         }
     }
-
-    /// While `on`, loading an image that isn't here waits for it (a save or export that needs
-    /// every image). Never on a thread that also delivers the answers.
-    pub fn block_on_missing(&self, on: bool) {
-        self.lock().blocking = on;
-    }
 }
 
 impl ImageLoader for Remote {
@@ -184,29 +183,56 @@ impl ImageLoader for Remote {
     }
 
     fn load(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        loop {
-            let (blocking, fresh) = {
-                let mut s = self.lock();
-                if let Some(b) = s.bytes.get(key) {
-                    return Some(Arc::clone(b));
-                }
-                let fresh = !s.asked.contains(key) && s.wanted.insert(key.to_string());
-                (s.blocking, fresh)
-            };
-            if fresh {
-                self.notify_wanted();
+        let fresh = {
+            let mut s = self.lock();
+            if let Some(b) = s.bytes.get(key) {
+                return Some(Arc::clone(b));
             }
-            if !blocking {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            !s.missing.contains(key) && !s.asked.contains(key) && s.wanted.insert(key.to_string())
+        };
+        if fresh {
+            self.notify_wanted();
         }
+        None
     }
 
     fn stream_to(&self, key: &str, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
         match self.load(key) {
             Some(b) => out.write_all(&b).map(|()| true),
             None => Ok(false),
+        }
+    }
+
+    fn stream_complete(&self, key: &str, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+        // The browser's one thread also reads the server's answers: it can't wait here. The image
+        // is asked for, and the save says to try again once it has arrived.
+        #[cfg(target_arch = "wasm32")]
+        {
+            return match self.load(key) {
+                Some(b) => out.write_all(&b).map(|()| true),
+                None if self.lock().missing.contains(key) => Ok(false),
+                None => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the file's images are still loading from the server: try again in a moment")),
+            };
+        }
+        // Waits while the server keeps answering; a connection that stops answering for
+        // STALL ends the wait with an error rather than hanging the save.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (mut seen, mut since) = (self.arrivals(), std::time::Instant::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        loop {
+            if let Some(b) = self.load(key) {
+                return out.write_all(&b).map(|()| true);
+            }
+            if self.lock().missing.contains(key) {
+                return Ok(false);
+            }
+            if self.arrivals() != seen {
+                seen = self.arrivals();
+                since = std::time::Instant::now();
+            } else if since.elapsed() > STALL {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the server stopped sending images (waiting for {key})")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
