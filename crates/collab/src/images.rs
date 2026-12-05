@@ -152,6 +152,7 @@ impl Remote {
             !s.wanted.is_empty()
         };
         self.arrivals.fetch_add(1, Ordering::Relaxed);
+        figcraft_doc::note_image_arrival();
         if let Some(f) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             f();
         }

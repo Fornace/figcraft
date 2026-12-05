@@ -5,6 +5,20 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+static ARRIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes whenever image bytes that weren't there arrive (a joined file's pictures come from its
+/// server as they are shown): a render made while they were missing is stale, though the document
+/// is the same.
+pub fn image_arrivals() -> u64 {
+    ARRIVALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Bytes of an image arrived: see [`image_arrivals`].
+pub fn note_image_arrival() {
+    ARRIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// On-demand backing store for encoded image bytes (such as a seekable `.figcraft` ZIP archive
 /// with a bounded encoded-byte LRU cache).
 pub trait ImageLoader: Send + Sync + std::fmt::Debug {

@@ -12,7 +12,8 @@ pub(super) struct JobKey {
     outlined: Vec<NodeId>,
     pub(super) skip: Vec<NodeId>,
     solo: Option<NodeId>,
-    /// Text lays out anew when fonts arrive (system fonts load in the background).
+    /// Text lays out anew when fonts arrive (system fonts load in the background), and pictures
+    /// draw when the bytes of a joined file's images arrive.
     fonts: u64,
     proof: bool,
     dots: Option<figcraft_render::Dots>,
@@ -131,7 +132,7 @@ pub(super) fn request_render(
         outlined: outlined.clone(),
         skip: skip.clone(),
         solo: ds.focused(),
-        fonts: figcraft_text::layout_generation(),
+        fonts: figcraft_render::retained::generation(),
         proof,
         dots,
         dark_sections,

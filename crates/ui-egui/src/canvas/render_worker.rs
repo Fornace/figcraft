@@ -366,7 +366,7 @@ fn same_request(a: &Job, fonts: u64, b: &Job) -> bool {
         && Arc::ptr_eq(&a.doc, &b.doc)
         && a.view.origin.0.to_bits() == b.view.origin.0.to_bits()
         && a.view.origin.1.to_bits() == b.view.origin.1.to_bits()
-        && figcraft_text::layout_generation() == fonts
+        && figcraft_render::retained::generation() == fonts
 }
 
 /// What [`Renders::refine_for`] got to.
@@ -589,7 +589,7 @@ impl Renders {
             Ok(Ok(steps)) => {
                 // A pan or an edit at this zoom builds on this render: no preview for it.
                 self.last = Some((job.uid, job.page, job.view.scale));
-                self.steps = Some(Stepping { job: job.clone(), fonts: figcraft_text::layout_generation(), steps, spent: 0.0 });
+                self.steps = Some(Stepping { job: job.clone(), fonts: figcraft_render::retained::generation(), steps, spent: 0.0 });
                 drawn.map(|d| {
                     self.handed_over(&d);
                     Refined::Shown(d)

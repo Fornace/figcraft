@@ -48,7 +48,7 @@ pub use figcraft_color as color;
 pub use figcraft_geom as geom;
 pub use font_record::FontRecord;
 pub use handoff::*;
-pub use image_data::{ImageData, ImageLoader, ImageStore};
+pub use image_data::{ImageData, ImageLoader, ImageStore, image_arrivals, note_image_arrival};
 pub use library::*;
 pub use node::*;
 pub use props::*;

@@ -284,6 +284,12 @@ impl Steps {
     }
 }
 
+/// What a kept render is stale after: fonts that were added (text lays out differently) and image
+/// bytes that arrived (a picture drawn while its bytes were still on their way is blank).
+pub fn generation() -> u64 {
+    figcraft_text::layout_generation().wrapping_add(figcraft_doc::image_arrivals())
+}
+
 /// Keeps the last rendered view; see the module docs.
 #[derive(Default)]
 pub struct Retained {
@@ -379,7 +385,7 @@ impl Retained {
             self.last = None;
             return None;
         };
-        let fonts = figcraft_text::layout_generation();
+        let fonts = generation();
         let last = self.last.take();
         // What the previous render found on the page holds while the document, the page and the
         // fonts (text's ink bounds) stay the same: a zoom works none of it out again.
