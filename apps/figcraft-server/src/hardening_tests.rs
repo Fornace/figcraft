@@ -123,7 +123,7 @@ fn a_zip_bomb_library_is_refused_before_it_unpacks() {
     drop(store);
     // Open to the public: a file published without the key holds no library at all.
     let mut store = Store::open(dir.path(), open(dir.path()).store()).unwrap();
-    let (mine, ..) = store.publish_open(ip("203.0.113.5"), "Mine", &snapshot("Mine")).unwrap();
+    let (mine, ..) = store.publish_open(ip("203.0.113.5"), "Mine", &snapshot("Mine"), None).unwrap();
     assert_eq!(store.publish_library(&mine.id, &archive(0, 0)).unwrap_err(), NO_PUBLIC_LIBRARY);
     assert_ne!(store.publish_library(&keyed.id, &archive(0, 0)).unwrap_err(), NO_PUBLIC_LIBRARY, "the operator's files still can");
 }

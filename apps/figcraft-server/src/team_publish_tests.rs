@@ -81,7 +81,7 @@ fn a_file_published_without_the_key_is_on_the_team_list_and_others_edit_it() {
 fn files_published_for_the_team_never_expire_and_the_server_says_so() {
     let dir = TempDir::new("team-publish-idle");
     let mut store = Store::open(dir.path(), workspace(dir.path()).store()).unwrap();
-    let (file, ..) = store.publish_team("Homepage", &snapshot("Homepage")).unwrap();
+    let (file, ..) = store.publish_team("Homepage", &snapshot("Homepage"), None).unwrap();
     store.age(&file.id, 400 * 86_400);
     assert!(store.sweep().is_empty(), "a year unopened, still kept");
     let info = store.hosting(&file.id).unwrap();

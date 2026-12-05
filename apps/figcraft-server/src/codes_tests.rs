@@ -185,7 +185,7 @@ fn codes_are_hashed_replaced_revoked_and_gone_with_the_file() {
     let me = ip("192.0.2.7");
     let (file, edit_token, view_link, shown, view_code) = {
         let mut store = Store::open(dir.path(), cfg.store()).unwrap();
-        let (file, edit, view, _owner) = store.publish_open(me, "Poster", &snapshot("Poster")).unwrap();
+        let (file, edit, view, _owner) = store.publish_open(me, "Poster", &snapshot("Poster"), None).unwrap();
         let shown = store.set_code(&file.id, &edit.token).unwrap();
         let view_code = store.set_code(&file.id, &view.token).unwrap();
         assert_ne!(shown, view_code, "a code per link");
@@ -226,7 +226,7 @@ fn codes_are_hashed_replaced_revoked_and_gone_with_the_file() {
 fn wrong_codes_lock_an_address_out_but_not_the_others() {
     let dir = TempDir::new("codes-lockout");
     let mut store = Store::open(dir.path(), open(dir.path()).store()).unwrap();
-    let (file, edit, _, _) = store.publish_open(ip("192.0.2.7"), "Poster", &snapshot("Poster")).unwrap();
+    let (file, edit, _, _) = store.publish_open(ip("192.0.2.7"), "Poster", &snapshot("Poster"), None).unwrap();
     let shown = store.set_code(&file.id, &edit.token).unwrap();
     let guesser = ip("198.51.100.9");
     for n in 0..WRONG_CODES {
@@ -297,7 +297,7 @@ fn the_limits_on_codes_over_time() {
 fn everyone_guessing_pauses_codes() {
     let dir = TempDir::new("codes-busy");
     let mut store = Store::open(dir.path(), open(dir.path()).store()).unwrap();
-    let (file, edit, _, _) = store.publish_open(ip("192.0.2.7"), "Poster", &snapshot("Poster")).unwrap();
+    let (file, edit, _, _) = store.publish_open(ip("192.0.2.7"), "Poster", &snapshot("Poster"), None).unwrap();
     let shown = store.set_code(&file.id, &edit.token).unwrap();
     // Junk costs no hashing, so a thousand wrong "codes" from a thousand addresses are quick.
     for n in 0..WRONG_CODES_PER_HOUR as u32 {

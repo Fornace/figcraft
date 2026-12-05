@@ -118,43 +118,43 @@ fn caps_per_address_and_for_everyone() {
     c.publishes_per_hour = 100;
     let mut store = Store::open(dir.path(), c.store()).unwrap();
     let (a, b) = (ip("203.0.113.1"), ip("203.0.113.2"));
-    store.publish_open(a, "One", &snapshot("One")).unwrap();
-    store.publish_open(a, "Two", &snapshot("Two")).unwrap();
-    let e = store.publish_open(a, "Three", &snapshot("Three")).unwrap_err();
+    store.publish_open(a, "One", &snapshot("One"), None).unwrap();
+    store.publish_open(a, "Two", &snapshot("Two"), None).unwrap();
+    let e = store.publish_open(a, "Three", &snapshot("Three"), None).unwrap_err();
     assert!(e.contains("keeps 2 files"), "{e}");
-    store.publish_open(b, "Other", &snapshot("Other")).unwrap();
+    store.publish_open(b, "Other", &snapshot("Other"), None).unwrap();
     drop(store);
     // Bytes per address, and for everyone (a byte: nothing fits).
     let mut tight = c.store();
     tight.hosting.max_bytes_per_ip = 1;
     let mut store = Store::open(dir.path(), tight.clone()).unwrap();
-    let e = store.publish_open(ip("203.0.113.3"), "Big", &snapshot("Big")).unwrap_err();
+    let e = store.publish_open(ip("203.0.113.3"), "Big", &snapshot("Big"), None).unwrap_err();
     assert!(e.contains("MiB it may keep"), "{e}");
     drop(store);
     tight.hosting.max_bytes_per_ip = u64::MAX;
     tight.hosting.max_total_bytes = 1;
     let mut store = Store::open(dir.path(), tight).unwrap();
-    let e = store.publish_open(ip("203.0.113.3"), "Big", &snapshot("Big")).unwrap_err();
+    let e = store.publish_open(ip("203.0.113.3"), "Big", &snapshot("Big"), None).unwrap_err();
     assert!(e.contains("server is full"), "{e}");
     drop(store);
     // Files for everyone (#1402): the count says the server is full too.
     let mut few = c.store();
     few.max_files = 2;
     let mut store = Store::open(dir.path(), few).unwrap();
-    let e = store.publish_open(ip("203.0.113.3"), "Third", &snapshot("Third")).unwrap_err();
+    let e = store.publish_open(ip("203.0.113.3"), "Third", &snapshot("Third"), None).unwrap_err();
     assert!(e.contains("server is full"), "{e}");
     drop(store);
     // Publishing too often.
     let mut c3 = open(dir.path());
     c3.publishes_per_hour = 1;
     let mut store = Store::open(dir.path(), c3.store()).unwrap();
-    store.publish_open(ip("198.51.100.7"), "Once", &snapshot("Once")).unwrap();
-    let e = store.publish_open(ip("198.51.100.7"), "Twice", &snapshot("Twice")).unwrap_err();
+    store.publish_open(ip("198.51.100.7"), "Once", &snapshot("Once"), None).unwrap();
+    let e = store.publish_open(ip("198.51.100.7"), "Twice", &snapshot("Twice"), None).unwrap_err();
     assert!(e.contains("too many files published"), "{e}");
     // Closed to the public: nobody publishes without the key.
     drop(store);
     let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
-    assert_eq!(store.publish_open(ip("198.51.100.8"), "No", &snapshot("No")).unwrap_err(), KEY_ONLY);
+    assert_eq!(store.publish_open(ip("198.51.100.8"), "No", &snapshot("No"), None).unwrap_err(), KEY_ONLY);
 }
 
 #[test]
@@ -166,29 +166,29 @@ fn caps_per_address_count_the_wider_ipv6_blocks() {
     let mut store = Store::open(dir.path(), c.store()).unwrap();
     // A /48 keeps 4 times one address's files: /64s in different /56s of it.
     for i in 0..4 {
-        store.publish_open(ip(&format!("2001:db8:1:{:x}::1", i << 8)), "One", &snapshot("One")).unwrap();
+        store.publish_open(ip(&format!("2001:db8:1:{:x}::1", i << 8)), "One", &snapshot("One"), None).unwrap();
     }
-    let e = store.publish_open(ip("2001:db8:1:400::1"), "Five", &snapshot("Five")).unwrap_err();
+    let e = store.publish_open(ip("2001:db8:1:400::1"), "Five", &snapshot("Five"), None).unwrap_err();
     assert!(e.contains("files on this server already"), "{e}");
     // A /56 keeps twice one address's files.
-    store.publish_open(ip("2001:db8:2:1::1"), "One", &snapshot("One")).unwrap();
-    store.publish_open(ip("2001:db8:2:2::1"), "Two", &snapshot("Two")).unwrap();
-    let e = store.publish_open(ip("2001:db8:2:3::1"), "Three", &snapshot("Three")).unwrap_err();
+    store.publish_open(ip("2001:db8:2:1::1"), "One", &snapshot("One"), None).unwrap();
+    store.publish_open(ip("2001:db8:2:2::1"), "Two", &snapshot("Two"), None).unwrap();
+    let e = store.publish_open(ip("2001:db8:2:3::1"), "Three", &snapshot("Three"), None).unwrap_err();
     assert!(e.contains("files on this server already"), "{e}");
     drop(store);
     // Bytes: one address keeps one file's worth, so a /48 keeps 4 files.
     let probe = TempDir::new("block-caps-probe");
     let mut p = Store::open(probe.path(), open(probe.path()).store()).unwrap();
-    let size = p.publish_open(ip("203.0.113.1"), "One", &snapshot("One")).unwrap().0.bytes;
+    let size = p.publish_open(ip("203.0.113.1"), "One", &snapshot("One"), None).unwrap().0.bytes;
     let dir = TempDir::new("block-caps-bytes");
     let mut s = open(dir.path()).store();
     s.hosting.max_files_per_ip = 100;
     s.hosting.max_bytes_per_ip = size;
     let mut store = Store::open(dir.path(), s).unwrap();
     for i in 0..4 {
-        store.publish_open(ip(&format!("2001:db8:3:{:x}::1", i << 8)), "One", &snapshot("One")).unwrap();
+        store.publish_open(ip(&format!("2001:db8:3:{:x}::1", i << 8)), "One", &snapshot("One"), None).unwrap();
     }
-    let e = store.publish_open(ip("2001:db8:3:400::1"), "One", &snapshot("One")).unwrap_err();
+    let e = store.publish_open(ip("2001:db8:3:400::1"), "One", &snapshot("One"), None).unwrap_err();
     assert!(e.contains("MiB it may keep"), "{e}");
 }
 
@@ -197,7 +197,7 @@ fn edits_count_the_wider_ipv6_blocks_too() {
     use figcraft_collab_net::hub::Backend;
     let probe = TempDir::new("block-room-probe");
     let mut p = Store::open(probe.path(), open(probe.path()).store()).unwrap();
-    let size = p.publish_open(ip("203.0.113.1"), "One", &snapshot("One")).unwrap().0.bytes;
+    let size = p.publish_open(ip("203.0.113.1"), "One", &snapshot("One"), None).unwrap().0.bytes;
     let dir = TempDir::new("block-room");
     let mut s = open(dir.path()).store();
     s.hosting.max_files_per_ip = 100;
@@ -206,7 +206,7 @@ fn edits_count_the_wider_ipv6_blocks_too() {
     let mut store = Store::open(dir.path(), s).unwrap();
     let mut ids = Vec::new();
     for i in 0..4 {
-        ids.push(store.publish_open(ip(&format!("2001:db8:4:{i:x}::1")), "One", &snapshot("One")).unwrap().0.id);
+        ids.push(store.publish_open(ip(&format!("2001:db8:4:{i:x}::1")), "One", &snapshot("One"), None).unwrap().0.id);
     }
     let server = Backend::open(&mut store, &ids[0]).unwrap();
     // Its own /64 has room for this, but its /56 doesn't.
@@ -221,8 +221,8 @@ fn idle_files_published_without_the_key_expire() {
     let mut c = open(dir.path());
     c.idle_days = 2.0;
     let mut store = Store::open(dir.path(), c.store()).unwrap();
-    let (public, ..) = store.publish_open(ip("203.0.113.9"), "Public", &snapshot("Public")).unwrap();
-    let (fresh, ..) = store.publish_open(ip("203.0.113.9"), "Fresh", &snapshot("Fresh")).unwrap();
+    let (public, ..) = store.publish_open(ip("203.0.113.9"), "Public", &snapshot("Public"), None).unwrap();
+    let (fresh, ..) = store.publish_open(ip("203.0.113.9"), "Fresh", &snapshot("Fresh"), None).unwrap();
     let (keyed, ..) = store.publish("Operator's", &snapshot("Operator's")).unwrap();
     store.age(&public.id, 2 * 86_400 + 1);
     store.age(&keyed.id, 365 * 86_400);
@@ -253,7 +253,7 @@ fn offline_commands_do_not_sweep_idle_files() {
     let mut c = open(dir.path());
     c.idle_days = 30.0;
     let mut store = Store::open(dir.path(), c.store()).unwrap();
-    let (public, ..) = store.publish_open(ip("203.0.113.9"), "Public", &snapshot("Public")).unwrap();
+    let (public, ..) = store.publish_open(ip("203.0.113.9"), "Public", &snapshot("Public"), None).unwrap();
     store.age(&public.id, 31 * 86_400);
     drop(store);
     let store = Store::try_open(dir.path(), c.store()).unwrap().unwrap();
