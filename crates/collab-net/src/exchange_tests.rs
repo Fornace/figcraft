@@ -148,6 +148,11 @@ fn make_links(d: &mut Driver<Script>, t0: Instant) {
     say(d, &admin(AdminReply::Code { code: "VWXYZ0123".into() }), t0);
 }
 
+/// What the inbox holds, without the join's image store (it comes with every join).
+fn drained(inbox: &Inbox) -> Vec<Event> {
+    inbox.drain().into_iter().filter(|e| !matches!(e, Event::Store(_))).collect()
+}
+
 #[test]
 fn publishing_without_the_key_uploads_shares_then_joins() {
     let t0 = Instant::now();
@@ -162,7 +167,7 @@ fn publishing_without_the_key_uploads_shares_then_joins() {
     assert!(matches!(last(&d), ClientMsg::Admin(Admin::Publish { name, .. }) if name == "Poster"));
     say(&mut d, &hosted(), t0);
     make_links(&mut d, t0);
-    let events = inbox.drain();
+    let events = drained(&inbox);
     let [Event::Hosting(h), Event::Published(p), Event::Shared(Ok(Shared { edit, view: Some(view), comment: Some(comment) }))] = events.as_slice()
     else {
         panic!("{events:#?}")
@@ -193,7 +198,7 @@ fn publishing_with_the_key_joins_without_sharing() {
     say(&mut d, &admin(AdminReply::Ready), t0);
     let published = AdminReply::Published { file: file(), edit: new_link("e0", Access::Edit, TOKEN), view: new_link("v0", Access::View, TOKEN) };
     say(&mut d, &admin(published), t0);
-    let events = inbox.drain();
+    let events = drained(&inbox);
     assert!(matches!(events.as_slice(), [Event::Status(Status::Connecting), Event::Published(p)] if p.owner.is_none()), "{events:#?}");
     d.opened(t0);
     assert!(matches!(last(&d), ClientMsg::Hello(h) if h.token == TOKEN));
@@ -280,7 +285,7 @@ fn sharing_that_fails_still_joins_the_file() {
     say(&mut d, &hosted(), t0);
     d.opened(t0);
     say(&mut d, &ServerMsg::Refused { reason: "wrong owner token".into() }, t0);
-    let events = inbox.drain();
+    let events = drained(&inbox);
     assert!(matches!(events.last(), Some(Event::Shared(Err(e))) if e.contains("wrong owner token")), "{events:#?}");
     assert_eq!(d.sock.opened.len(), 3, "the file is joined anyway");
     // A server from before join codes (and comment links) shares the edit and view links without
@@ -298,7 +303,7 @@ fn sharing_that_fails_still_joins_the_file() {
         say(&mut d, &hosting(), t0);
         d.closed(1000, "that message couldn't be read", t0);
     }
-    let events = inbox.drain();
+    let events = drained(&inbox);
     assert!(
         matches!(events.last(), Some(Event::Shared(Ok(s))) if s.edit.code.is_none() && s.view.as_ref().is_some_and(|v| v.code.is_none()) && s.comment.is_none())
     );

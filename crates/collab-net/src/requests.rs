@@ -77,7 +77,7 @@ pub(crate) fn upload(name: &str, doc: &Document) -> Result<Lazy, String> {
         return Ok(Box::new(std::iter::once(Ok(Admin::Publish { name, snapshot }))));
     }
     let snapshot = Replica::new(doc.clone()).snapshot_manifest().map_err(|e| e.to_string())?;
-    let upload = crate::token::file_id()?;
+    let upload = upload_id()?;
     let sent = upload.clone();
     let put = doc.images.clone().into_iter().map(move |(key, img)| match img.bytes() {
         Some(b) => Ok(Admin::PutImage { upload: sent.clone(), key, bytes: figcraft_collab::images::Blob(b.as_ref().clone()) }),
@@ -201,4 +201,21 @@ mod key_tests {
         assert!(key_over_tls(&at("ws://share.example:9000/"), None).is_ok());
         assert!(key_over_tls(&at("ws://share.example:9000/"), Some(" ")).is_ok());
     }
+}
+
+/// A name for an upload in progress (64 random bits, as a file id).
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_id() -> Result<String, String> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| format!("no secure random numbers: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// The same in the browser, from the page's crypto random numbers.
+#[cfg(target_arch = "wasm32")]
+fn upload_id() -> Result<String, String> {
+    let crypto = web_sys::window().and_then(|w| w.crypto().ok()).ok_or("the page has no secure random numbers")?;
+    let mut b = [0u8; 8];
+    crypto.get_random_values_with_u8_array(&mut b).map_err(|_| "the page has no secure random numbers".to_string())?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }

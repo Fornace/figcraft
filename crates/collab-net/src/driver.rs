@@ -109,9 +109,25 @@ impl<S: Socket> Driver<S> {
     /// Start joining (progress arrives in `inbox`).
     pub(crate) fn start(sock: S, cfg: GuestConfig, inbox: Inbox, now: Instant) -> Self {
         let mut d = Self::new(sock, cfg, inbox, now);
+        d.inbox.push(Event::Store(figcraft_engine::live::RemoteStore(d.cfg.store.clone())));
+        let wake = d.inbox.clone();
+        d.cfg.store.on_arrival(move || wake.wake());
         d.inbox.push(Event::Status(Status::Connecting));
         d.connect(now);
         d
+    }
+
+    /// Ask the server for the images something wants to show (the joined file's pictures come when
+    /// they are drawn, a few at a time).
+    pub(crate) fn pump_images(&mut self, now: Instant) {
+        if self.asking.is_some() || !self.conn.as_ref().is_some_and(|c| c.welcomed) {
+            return;
+        }
+        for key in self.cfg.store.take_wanted() {
+            if !self.write(&ClientMsg::FetchImage { key }) {
+                return self.end(Outcome::Retry("the connection dropped".into()), now);
+            }
+        }
     }
 
     /// Start with what `next` asks a server (a background request): the events it ends in go to
@@ -147,6 +163,10 @@ impl<S: Socket> Driver<S> {
                 match join {
                     Some(invite) => {
                         self.cfg.invite = invite;
+                        // The session that follows shows the file's images as they are asked for.
+                        self.inbox.push(Event::Store(figcraft_engine::live::RemoteStore(self.cfg.store.clone())));
+                        let wake = self.inbox.clone();
+                        self.cfg.store.on_arrival(move || wake.wake());
                         self.connect(now);
                     }
                     None => self.done = true,
@@ -257,11 +277,14 @@ impl<S: Socket> Driver<S> {
                 c.welcomed = true;
                 self.was_live = true;
                 self.attempt = 0;
+                // What was asked on an earlier connection is asked again on this one.
+                self.cfg.store.reset_asked();
                 if let Some(p) = self.pending.take() {
                     self.presence(p, now);
                 }
             }
         }
+        self.pump_images(now);
     }
 
     /// A text message: not something the host sends.
@@ -390,6 +413,7 @@ impl<S: Socket> Driver<S> {
         if now >= last_heard + silence {
             return self.end(Outcome::Retry("the host stopped answering".into()), now);
         }
+        self.pump_images(now);
         let ok = self.send_paced(now) && self.throttle.take_due(now).is_none_or(|p| self.write(&ClientMsg::Presence(p)));
         let ok = ok && (now < last_ping + l.keepalive || self.ping(now));
         if !ok {

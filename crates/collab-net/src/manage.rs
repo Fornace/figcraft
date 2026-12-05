@@ -28,6 +28,22 @@ pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetL
     request_lazy(server, key, Box::new(requests.into_iter().map(Ok)), limits, timeout)
 }
 
+/// Keep `doc` on the server as a new file named `name`, with the server's `key`: each image is sent
+/// on its own (read from the document as it goes), then the document; the server's answer to the
+/// last ([`AdminReply::Published`], or why not).
+pub fn publish_document(
+    server: &Endpoint,
+    key: &str,
+    name: &str,
+    doc: &figcraft_doc::Document,
+    limits: &NetLimits,
+    timeout: Duration,
+) -> Result<AdminReply, String> {
+    let requests = crate::requests::upload(name, doc)?;
+    let replies = request_lazy(server, key, requests, limits, timeout)?;
+    replies.into_iter().last().ok_or_else(|| "the server didn't answer".to_string())
+}
+
 /// [`request`] with the requests made as they are sent.
 pub(crate) fn request_lazy(server: &Endpoint, key: &str, requests: Lazy, limits: &NetLimits, timeout: Duration) -> Result<Vec<AdminReply>, String> {
     let admin = |m: ServerMsg| match m {

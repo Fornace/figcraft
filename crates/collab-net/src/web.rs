@@ -164,6 +164,16 @@ fn run(id: u64, driver: Driver<BrowserSocket>) {
     }
 }
 
+/// Connection `id` asks for the images its file shows (and the page draws again as they arrive).
+fn wire_images(id: u64, cfg: &GuestConfig) {
+    // Asked on a turn of its own: the store may be asked from inside the driver (a reconnect).
+    cfg.store.on_wanted(move || {
+        let Some(w) = web_sys::window() else { return };
+        let run = Closure::once_into_js(move || with_driver(id, |d, now| d.pump_images(now)));
+        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(run.unchecked_ref(), 0);
+    });
+}
+
 /// A new connection's number and its socket.
 fn socket() -> (u64, BrowserSocket) {
     let id = NEXT_ID.with(|n| n.replace(n.get() + 1));
@@ -224,6 +234,7 @@ impl LiveLink for NetLink {
         let (id, sock) = socket();
         let inbox = self.sessions.inbox();
         let cfg = GuestConfig { lookup, ..GuestConfig::new(invite, name.to_string()) };
+        wire_images(id, &cfg);
         run(id, Driver::start(sock, cfg, inbox.clone(), Instant::now()));
         self.started(session, id, inbox);
         Ok(())
@@ -239,6 +250,7 @@ impl LiveLink for NetLink {
         let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share };
         let (id, sock) = socket();
         let inbox = self.sessions.inbox();
+        wire_images(id, &cfg);
         run(id, Driver::publish(sock, cfg, job, inbox.clone(), Instant::now()));
         self.started(session, id, inbox);
         Ok(())
