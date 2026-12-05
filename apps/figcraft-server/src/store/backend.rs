@@ -18,6 +18,7 @@ fn changes_files(req: &Admin) -> bool {
             | Admin::Owned { .. }
             | Admin::RemovePeer { .. }
             | Admin::Team
+            | Admin::PutImage { .. }
     )
 }
 
@@ -183,12 +184,16 @@ impl Backend for Store {
         let failed = |reason: &str| Handled::from(AdminReply::Failed { reason: reason.to_string() });
         let file = match &req {
             // A workspace for the team: published straight to the team list, kept as with the key.
-            Admin::Publish { name, snapshot } if self.cfg.hosting.team_publish => {
+            Admin::PutImage { upload, key, bytes } if self.cfg.hosting.team_publish || self.cfg.hosting.open => {
+                return self.stage_image(upload, key, &bytes.0).map_or_else(|e| failed(&e), |()| AdminReply::Done.into());
+            }
+            Admin::Publish { name, snapshot } | Admin::PublishUploaded { name, snapshot, .. } if self.cfg.hosting.team_publish => {
                 if !self.abuse.allow(ip, Action::Admin, self.clock()) {
                     log::info!("event=refused ip={ip} reason=admin_per_address");
                     return failed(BUSY_ADMIN);
                 }
-                return match self.publish_team(name, snapshot) {
+                let upload = if let Admin::PublishUploaded { upload, .. } = &req { Some(upload.as_str()) } else { None };
+                return match self.publish_team(name, snapshot, upload) {
                     Ok((file, edit, view, owner)) => AdminReply::Hosted { file, edit, view, owner, expires: None }.into(),
                     Err(e) => {
                         log::info!("event=publish_refused ip={ip} reason={e:?}");
@@ -196,8 +201,9 @@ impl Backend for Store {
                     }
                 };
             }
-            Admin::Publish { name, snapshot } => {
-                return match self.publish_open(ip, name, snapshot) {
+            Admin::Publish { name, snapshot } | Admin::PublishUploaded { name, snapshot, .. } => {
+                let upload = if let Admin::PublishUploaded { upload, .. } = &req { Some(upload.as_str()) } else { None };
+                return match self.publish_open(ip, name, snapshot, upload) {
                     Ok((file, edit, view, owner)) => {
                         let expires = self.files.get(&file.id).and_then(|e| self.expires(&e.meta));
                         AdminReply::Hosted { file, edit, view, owner, expires }.into()
@@ -240,6 +246,11 @@ impl Backend for Store {
                 Ok((file, edit, view)) => AdminReply::Published { file, edit, view }.into(),
                 Err(e) => failed(e),
             },
+            Admin::PublishUploaded { name, upload, snapshot } => match self.publish_with(&name, &snapshot, Some(&upload)) {
+                Ok((file, edit, view)) => AdminReply::Published { file, edit, view }.into(),
+                Err(e) => failed(e),
+            },
+            Admin::PutImage { upload, key, bytes } => self.stage_image(&upload, &key, &bytes.0).map_or_else(failed, |()| AdminReply::Done.into()),
             Admin::Files => AdminReply::Files(self.list(open)).into(),
             Admin::Links { file } => self.links(&file).map_or_else(failed, |l| AdminReply::Links(l).into()),
             Admin::CreateLink { file, access, label } => self.create_link(&file, access, &label).map_or_else(failed, |l| AdminReply::Link(l).into()),

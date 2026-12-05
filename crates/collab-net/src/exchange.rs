@@ -27,7 +27,9 @@ use crate::requests::{self, Publish, REFUSED};
 pub(crate) struct Exchange {
     pub(crate) server: Endpoint,
     open: ClientMsg,
-    requests: VecDeque<ClientMsg>,
+    requests: Box<dyn Iterator<Item = Result<ClientMsg, String>>>,
+    /// The last request is out (or there was none).
+    exhausted: bool,
     answers: Answers,
     /// The server let the connection in (its first answer came).
     ready: bool,
@@ -65,6 +67,11 @@ impl Exchange {
     /// Ask `server` `requests`: with its `key`, else (open hosting) as anyone, or as the owner of
     /// `file` with its `owner` token.
     pub(crate) fn new(server: Endpoint, key: Option<&str>, file: &str, owner: &str, requests: Vec<Admin>) -> Self {
+        Self::lazy(server, key, file, owner, Box::new(requests.into_iter().map(Ok)))
+    }
+
+    /// [`new`](Self::new) with the requests made as they are sent.
+    pub(crate) fn lazy(server: Endpoint, key: Option<&str>, file: &str, owner: &str, requests: requests::Lazy) -> Self {
         let open = match key {
             Some(key) => ClientMsg::Manage(Manage { protocol: PROTOCOL, key: key.to_string(), client_version: message::client_version() }),
             None => ClientMsg::OpenHosting(OpenHosting {
@@ -74,28 +81,28 @@ impl Exchange {
                 owner: owner.to_string(),
             }),
         };
-        Self::opened(server, open, requests.into_iter().map(ClientMsg::Admin).collect())
+        Self::opened(server, open, Box::new(requests.map(|r| r.map(ClientMsg::Admin))))
     }
 
     /// Ask the library of the file behind `invite` one thing.
     pub(crate) fn library(invite: Invite, req: LibraryReq) -> Self {
         let open = OpenLibrary { protocol: PROTOCOL, file: invite.file, token: invite.token, client_version: message::client_version() };
-        Self::opened(invite.server, ClientMsg::OpenLibrary(open), VecDeque::from([ClientMsg::Library(req)]))
+        Self::opened(invite.server, ClientMsg::OpenLibrary(open), Box::new(std::iter::once(Ok(ClientMsg::Library(req)))))
     }
 
     /// Ask the server of `invite` for the link of its file on the server's team list.
     pub(crate) fn team(invite: &Invite) -> Self {
-        Self::opened(invite.server.clone(), crate::join::ask(invite, &Lookup::Team), VecDeque::new())
+        Self::opened(invite.server.clone(), crate::join::ask(invite, &Lookup::Team), Box::new(std::iter::empty()))
     }
 
     /// Ask the plugin directory of `server` one thing, with its `key` (empty: only browsing).
     pub(crate) fn plugins(server: Endpoint, key: String, req: PluginReq) -> Self {
         let open = OpenPlugins { protocol: PROTOCOL, key, client_version: message::client_version() };
-        Self::opened(server, ClientMsg::OpenPlugins(open), VecDeque::from([ClientMsg::Plugins(req)]))
+        Self::opened(server, ClientMsg::OpenPlugins(open), Box::new(std::iter::once(Ok(ClientMsg::Plugins(req)))))
     }
 
-    fn opened(server: Endpoint, open: ClientMsg, requests: VecDeque<ClientMsg>) -> Self {
-        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false }
+    fn opened(server: Endpoint, open: ClientMsg, requests: Box<dyn Iterator<Item = Result<ClientMsg, String>>>) -> Self {
+        Self { server, open, requests, exhausted: false, answers: Answers::default(), ready: false, asked: false }
     }
 
     /// The connection's first message.
@@ -105,7 +112,7 @@ impl Exchange {
 
     /// Every request is answered.
     pub(crate) fn done(&self) -> bool {
-        self.ready && !self.asked && self.requests.is_empty()
+        self.ready && !self.asked && self.exhausted
     }
 
     pub(crate) fn answers(self) -> Answers {
@@ -154,7 +161,13 @@ impl Exchange {
             _ => return Err("the server sent something other than an answer".into()),
         }
         self.asked = false;
-        let next = self.requests.pop_front();
+        let next = match self.requests.next() {
+            Some(r) => Some(r?),
+            None => {
+                self.exhausted = true;
+                None
+            }
+        };
         self.asked = next.is_some();
         Ok(next)
     }
@@ -173,12 +186,12 @@ pub(crate) fn publish(job: Publish) -> Next {
         Ok(r) => r,
         Err(e) => return not_published(&e),
     };
-    let ex = Exchange::new(server.clone(), key.as_deref(), "", "", vec![upload]);
+    let ex = Exchange::lazy(server.clone(), key.as_deref(), "", "", upload);
     Next::Ask(
         Box::new(ex),
         Box::new(move |answers| {
             let (hosting, uploaded) = match answers {
-                Ok(a) => (a.hosting, requests::uploaded(&server, a.replies.into_iter().next())),
+                Ok(a) => (a.hosting, requests::uploaded(&server, a.replies.into_iter().last())),
                 Err(e) => (None, Err(e)),
             };
             let (edit, published) = match uploaded {

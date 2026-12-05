@@ -4,21 +4,52 @@ use super::{
     ReportInfo, SNAPSHOT, SWEEP_EVERY, Server, Store, TOUCH_EVERY, clean_name, clean_reason, disk, fs, hash, ip_blocks, ip_key, new_link, now,
     same_secret, token, write_json,
 };
+use crate::images::{DirImages, IMAGES, UPLOADS};
+use figcraft_collab::images::Home;
 
 impl Store {
     /// Keep a document (its snapshot) as a new file with an edit link and a view link.
     pub fn publish(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink), String> {
-        self.keep(name, snapshot, None, false, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
+        self.publish_with(name, snapshot, None)
+    }
+
+    /// [`publish`](Self::publish) with the images the upload `upload` staged ([`stage_image`](Self::stage_image)).
+    pub fn publish_with(&mut self, name: &str, snapshot: &[Change], upload: Option<&str>) -> Result<(FileInfo, NewLink, NewLink), String> {
+        self.keep(name, snapshot, upload, None, false, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
+    }
+
+    /// Stage image `key` of the upload `upload` (a publish names the upload once all its images are
+    /// there): in the data directory, never in memory.
+    pub fn stage_image(&mut self, upload: &str, key: &str, bytes: &[u8]) -> Result<(), String> {
+        if !super::valid_id(upload) {
+            return Err("that upload can't be named (1 to 64 letters, digits, - or _)".into());
+        }
+        if let Some(why) = self.low_disk() {
+            return Err(why);
+        }
+        DirImages::check(key, bytes)?;
+        let staged = self.staged(upload);
+        let images = DirImages::open(&staged);
+        let cap = self.cfg.hosting.max_bytes_per_ip.min(self.cfg.hosting.max_total_bytes);
+        if images.bytes().saturating_add(bytes.len() as u64) > cap {
+            return Err(format!("this upload would take more than the {} MiB this server keeps", cap >> 20));
+        }
+        images.put(key, bytes).map_err(|e| format!("couldn't keep the image: {e}"))
+    }
+
+    /// Where the images of upload `upload` wait.
+    pub(super) fn staged(&self, upload: &str) -> std::path::PathBuf {
+        self.root.join(UPLOADS).join(upload)
     }
 
     /// Keep a document published without the key by someone who reaches a server whose team list
     /// takes files (`team_publish`): on the team list from the start, never expiring, with an owner
     /// token for whoever published it (to share, rename or remove it as on a public server).
-    pub fn publish_team(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink, String), String> {
+    pub fn publish_team(&mut self, name: &str, snapshot: &[Change], upload: Option<&str>) -> Result<(FileInfo, NewLink, NewLink, String), String> {
         if !self.cfg.hosting.team_publish {
             return Err(KEY_ONLY.into());
         }
-        let (info, edit, view, owner) = self.keep(name, snapshot, None, true, &|_| Ok(()))?;
+        let (info, edit, view, owner) = self.keep(name, snapshot, upload, None, true, &|_| Ok(()))?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -52,7 +83,7 @@ impl Store {
 
     /// Keep a document published without the key from `ip`, within the caps on what one address
     /// and everyone may keep: the file, its links and its owner token.
-    pub fn publish_open(&mut self, ip: IpAddr, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink, String), String> {
+    pub fn publish_open(&mut self, ip: IpAddr, name: &str, snapshot: &[Change], upload: Option<&str>) -> Result<(FileInfo, NewLink, NewLink, String), String> {
         let h = &self.cfg.hosting;
         let (open, max_files, max_ip, max_all) = (h.open, h.max_files_per_ip, h.max_bytes_per_ip, h.max_total_bytes);
         if !open {
@@ -82,7 +113,7 @@ impl Store {
             }
             Ok(())
         };
-        let (info, edit, view, owner) = self.keep(name, snapshot, Some(ip), false, &fits)?;
+        let (info, edit, view, owner) = self.keep(name, snapshot, upload, Some(ip), false, &fits)?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -93,6 +124,31 @@ impl Store {
         &mut self,
         name: &str,
         snapshot: &[Change],
+        upload: Option<&str>,
+        ip: Option<IpAddr>,
+        team: bool,
+        fits: &dyn Fn(u64) -> Result<(), String>,
+    ) -> Result<(FileInfo, NewLink, NewLink, Option<String>), String> {
+        // The images wait in a folder of their own until the file exists, then it becomes the file's
+        // images folder; a refused file leaves nothing behind.
+        let staging = match upload {
+            Some(u) if super::valid_id(u) => self.staged(u),
+            Some(_) => return Err("that upload can't be named".into()),
+            None => self.staged(&token::file_id()?),
+        };
+        let kept = self.keep_staged(name, snapshot, &staging, upload.is_some(), ip, team, fits);
+        if kept.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        kept
+    }
+
+    fn keep_staged(
+        &mut self,
+        name: &str,
+        snapshot: &[Change],
+        staging: &std::path::Path,
+        uploaded: bool,
         ip: Option<IpAddr>,
         team: bool,
         fits: &dyn Fn(u64) -> Result<(), String>,
@@ -103,7 +159,11 @@ impl Store {
         if let Some(why) = self.low_disk() {
             return Err(why);
         }
-        let replica = Replica::from_snapshot(snapshot.to_vec()).map_err(|e| format!("the file couldn't be read: {e}"))?;
+        // Images sent with the snapshot are kept in the staging folder as it is read; those of an
+        // upload are there already, and the snapshot names them.
+        let staged = DirImages::open(staging);
+        let _ = uploaded;
+        let replica = Replica::from_snapshot_in(snapshot.to_vec(), Home::of(staged.clone())).map_err(|e| format!("the file couldn't be read: {e}"))?;
         if replica.document().node_count() > self.cfg.core.max_nodes {
             return Err(format!("the file has more than {} layers", self.cfg.core.max_nodes));
         }
@@ -120,7 +180,7 @@ impl Store {
         if bytes.len() as u64 > self.cfg.max_file_bytes {
             return Err(format!("the file is {} MiB; this server keeps files up to {} MiB", bytes.len() >> 20, self.cfg.max_file_bytes >> 20));
         }
-        fits(bytes.len() as u64)?;
+        fits((bytes.len() as u64).saturating_add(staged.bytes()))?;
         let id = loop {
             let id = token::file_id()?;
             if !self.files.contains_key(&id) && !self.dir(&id).exists() {
@@ -145,6 +205,10 @@ impl Store {
         let dir = self.dir(&id);
         let written = fs::create_dir_all(&dir)
             .map_err(|e| e.to_string())
+            .and_then(|()| match staging.exists() {
+                true => fs::rename(staging, dir.join(IMAGES)).map_err(|e| format!("couldn't move the images in: {e}")),
+                false => Ok(()),
+            })
             .and_then(|()| {
                 disk::sync_dir(Some(&self.root.join(FILES)));
                 disk::write_atomic(&dir.join(SNAPSHOT), &bytes).map_err(|e| e.to_string())
@@ -159,7 +223,8 @@ impl Store {
         }
         let opened_written = meta.opened;
         let (links, bytes_kept) = (vec![edit.clone(), view.clone()], (bytes.len() + LOG_HEADER) as u64);
-        let entry = Entry { meta, links, log: None, bytes: bytes_kept, forced: 0, parked: None, opened_written };
+        let images = DirImages::open(&dir.join(IMAGES));
+        let entry = Entry { meta, links, log: None, bytes: bytes_kept, forced: 0, parked: None, opened_written, images };
         self.files.insert(id.clone(), entry);
         let info = self.files.get(&id).map(|e| self.info(&id, e, None)).ok_or("the file vanished")?;
         match ip {
@@ -229,6 +294,15 @@ impl Store {
         for e in self.files.values_mut() {
             if e.parked.as_ref().is_some_and(|p| p.at.elapsed() > PARK_FOR) {
                 e.parked = None;
+            }
+        }
+        // Uploads nobody finished within a day.
+        if let Ok(entries) = fs::read_dir(self.root.join(UPLOADS)) {
+            for e in entries.flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 24 * 3600);
+                if old {
+                    let _ = fs::remove_dir_all(e.path());
+                }
             }
         }
         let due: Vec<String> =

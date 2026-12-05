@@ -435,6 +435,16 @@ pub enum Admin {
     /// [`AdminReply::Team`]; they are joined with [`ResolveTeam`]. Servers older than this request
     /// can't read it.
     Team,
+    /// Part of a publish: keep image `key` for the file `upload` names, which [`PublishUploaded`]
+    /// then makes (the server stages it, so a project's images go one request each and no
+    /// message or memory holds them all): [`AdminReply::Done`].
+    ///
+    /// [`PublishUploaded`]: Admin::PublishUploaded
+    PutImage { upload: String, key: String, bytes: crate::images::Blob },
+    /// Keep a document as a new file like [`Admin::Publish`], its images being the ones
+    /// [`Admin::PutImage`] sent for `upload`: the snapshot carries them as manifests
+    /// ([`Replica::snapshot_manifest`](crate::Replica::snapshot_manifest)).
+    PublishUploaded { name: String, upload: String, snapshot: Vec<Change> },
 }
 
 /// The most files an [`AdminReply::Team`] lists (the most recently changed ones).

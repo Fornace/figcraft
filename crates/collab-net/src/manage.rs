@@ -17,7 +17,7 @@ use crate::invite::{Endpoint, Invite, Lookup};
 use crate::join::ask;
 use crate::net::{Duplex, NetLimits, config, open};
 pub(crate) use crate::requests::REFUSED;
-use crate::requests::{code_requests, comment_request, directory_error, hosting_error, link_requests, made_comment, made_links, shared};
+use crate::requests::{Lazy, code_requests, comment_request, directory_error, hosting_error, link_requests, made_comment, made_links, shared};
 
 type Ws = WebSocket<Duplex>;
 
@@ -25,6 +25,11 @@ type Ws = WebSocket<Duplex>;
 /// server can't be reached, refuses the key or closes the connection (a request it can't do is a
 /// [`AdminReply::Failed`] reply, not an error). Never echoes the key.
 pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetLimits, timeout: Duration) -> Result<Vec<AdminReply>, String> {
+    request_lazy(server, key, Box::new(requests.into_iter().map(Ok)), limits, timeout)
+}
+
+/// [`request`] with the requests made as they are sent.
+pub(crate) fn request_lazy(server: &Endpoint, key: &str, requests: Lazy, limits: &NetLimits, timeout: Duration) -> Result<Vec<AdminReply>, String> {
     let admin = |m: ServerMsg| match m {
         ServerMsg::Admin(r) => Some(*r),
         _ => None,
@@ -36,9 +41,9 @@ pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetL
         AdminReply::Ready => {}
         other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
     }
-    let mut replies = Vec::with_capacity(requests.len());
+    let mut replies = Vec::new();
     for r in requests {
-        send(&mut ws, &ClientMsg::Admin(r))?;
+        send(&mut ws, &ClientMsg::Admin(r?))?;
         replies.push(reply(&mut ws, limits, admin)?);
     }
     close(ws);
@@ -58,6 +63,18 @@ pub fn hosting(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(HostInfo, Vec<AdminReply>), String> {
+    hosting_lazy(server, file, owner, Box::new(requests.into_iter().map(Ok)), limits, timeout)
+}
+
+/// [`hosting`] with the requests made as they are sent.
+pub(crate) fn hosting_lazy(
+    server: &Endpoint,
+    file: &str,
+    owner: &str,
+    requests: Lazy,
+    limits: &NetLimits,
+    timeout: Duration,
+) -> Result<(HostInfo, Vec<AdminReply>), String> {
     let admin = |m: ServerMsg| match m {
         ServerMsg::Admin(r) => Some(*r),
         _ => None,
@@ -70,9 +87,9 @@ pub fn hosting(
         _ => None,
     })
     .map_err(|e| hosting_error(server, e))?;
-    let mut replies = Vec::with_capacity(requests.len());
+    let mut replies = Vec::new();
     for r in requests {
-        send(&mut ws, &ClientMsg::Admin(r))?;
+        send(&mut ws, &ClientMsg::Admin(r?))?;
         replies.push(reply(&mut ws, limits, admin)?);
     }
     close(ws);

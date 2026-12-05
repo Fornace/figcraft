@@ -185,15 +185,15 @@ pub(crate) fn upload_file(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(Invite, Published, Option<HostInfo>), String> {
-    let publish = vec![requests::upload(name, doc)?];
+    let publish = requests::upload(name, doc)?;
     let (replies, hosting) = match key {
-        Some(key) => (manage::request(server, key, publish, limits, timeout)?, None),
+        Some(key) => (manage::request_lazy(server, key, publish, limits, timeout)?, None),
         None => {
-            let (info, replies) = manage::hosting(server, "", "", publish, limits, timeout)?;
+            let (info, replies) = manage::hosting_lazy(server, "", "", publish, limits, timeout)?;
             (replies, Some(info))
         }
     };
-    let (edit, published) = requests::uploaded(server, replies.into_iter().next())?;
+    let (edit, published) = requests::uploaded(server, replies.into_iter().last())?;
     Ok((edit, published, hosting))
 }
 

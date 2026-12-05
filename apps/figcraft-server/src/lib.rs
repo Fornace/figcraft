@@ -14,6 +14,7 @@ pub mod codes;
 pub mod config;
 pub mod directory;
 pub mod disk;
+pub mod images;
 pub mod store;
 
 use std::net::{SocketAddr, TcpListener};

@@ -63,10 +63,28 @@ pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
     }
 }
 
-/// The request that keeps `doc` on a server as a new file named `name`.
-pub(crate) fn upload(name: &str, doc: &Document) -> Result<Admin, String> {
-    let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
-    Ok(Admin::Publish { name: name.to_string(), snapshot })
+/// Requests read one at a time as they are sent, so a project's images are never all in memory
+/// again (a failed read ends the exchange).
+pub(crate) type Lazy = Box<dyn Iterator<Item = Result<Admin, String>>>;
+
+/// The requests that keep `doc` on a server as a new file named `name`: each image on its own, then
+/// the document with the images as manifests. Only the last is answered with the file
+/// ([`uploaded`]).
+pub(crate) fn upload(name: &str, doc: &Document) -> Result<Lazy, String> {
+    let name = name.to_string();
+    if doc.images.is_empty() {
+        let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
+        return Ok(Box::new(std::iter::once(Ok(Admin::Publish { name, snapshot }))));
+    }
+    let snapshot = Replica::new(doc.clone()).snapshot_manifest().map_err(|e| e.to_string())?;
+    let upload = crate::token::file_id()?;
+    let sent = upload.clone();
+    let put = doc.images.clone().into_iter().map(move |(key, img)| match img.bytes() {
+        Some(b) => Ok(Admin::PutImage { upload: sent.clone(), key, bytes: figcraft_collab::images::Blob(b.as_ref().clone()) }),
+        None => Err(format!("the bytes of image {key} can't be read")),
+    });
+    let publish = std::iter::once_with(move || Ok(Admin::PublishUploaded { name, upload, snapshot }));
+    Ok(Box::new(put.chain(publish)))
 }
 
 /// What `server`'s answer to [`upload`] means: the edit link to join the file with, and where it

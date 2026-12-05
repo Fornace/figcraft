@@ -11,6 +11,8 @@
 //!                                link's token (see `team`)
 //! <data>/files/<id>/snapshot.bin the session state at the last compaction
 //! <data>/files/<id>/log.bin      what changed since (see `disk`)
+//! <data>/files/<id>/images/<key> its images, one member each (see `images`)
+//! <data>/uploads/<upload>/       images of a publish in progress, until the file is made
 //! <data>/files/<id>/library-<version>.bin  its team library, when one was published (a `.figcraft`
 //!                                archive; `library.bin` from servers before versioned names)
 //! <data>/files/<id>/usage.json   how other files use that library, as their apps report it
@@ -37,6 +39,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Cursor, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use figcraft_collab::message::{
@@ -52,6 +55,7 @@ use sha2::{Digest, Sha256};
 use crate::abuse::{Abuse, AbuseConfig, Action};
 use crate::codes::{self, Sealed};
 use crate::directory::{Directory, DirectoryConfig};
+use crate::images::{DirImages, IMAGES, UPLOADS};
 use crate::disk::{self, ACTIONS, ASSET_ACTIONS, LIBRARY, LINKS, LOG, LOG_HEADER, META, SNAPSHOT, USAGE};
 
 mod backend;
@@ -292,6 +296,8 @@ struct Entry {
     parked: Option<Parked>,
     /// The `opened` time `meta.json` holds ([`TOUCH_EVERY`]).
     opened_written: u64,
+    /// Its images on disk: the session's document holds handles on them.
+    images: Arc<DirImages>,
 }
 
 /// A file everyone left lately, kept loaded so a join soon after neither reads it nor rewrites it
@@ -405,7 +411,7 @@ pub fn hash(token: &str) -> String {
 }
 
 /// A file or link id as this store makes them (and nothing a path could misuse).
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -530,6 +536,8 @@ impl Store {
         for problem in startup_problems {
             store.note(problem);
         }
+        // Uploads that were under way when the server stopped are lost with it: their sender starts over.
+        let _ = fs::remove_dir_all(root.join(UPLOADS));
         store.scan(&dir);
         store.blocked = store.read_list::<String>(BLOCKED).iter().filter_map(|s| s.parse().ok()).map(ip_key).collect();
         store.reports = store.read_list(REPORTS);
@@ -613,7 +621,8 @@ impl Store {
         }
         let bytes = [SNAPSHOT, LOG].iter().filter_map(|n| fs::metadata(path.join(n)).ok()).map(|m| m.len()).sum();
         let opened_written = meta.opened;
-        Ok(Entry { meta, links, log: None, bytes, forced: 0, parked: None, opened_written })
+        let images = DirImages::open(&path.join(IMAGES));
+        Ok(Entry { meta, links, log: None, bytes, forced: 0, parked: None, opened_written, images })
     }
 
     /// The server key (for managing files).
@@ -655,8 +664,14 @@ impl Store {
         self.files.get_mut(id).ok_or_else(|| "this file isn't on the server (it may have been removed)".to_string())
     }
 
-    /// A file's bytes on disk (its snapshot and log), with the log records not written yet.
+    /// A file's bytes on disk (its snapshot, log and images), with the log records not written yet.
     fn bytes(&self, id: &str) -> u64 {
+        self.files.get(id).map_or(0, |e| e.bytes + e.images.bytes() + e.log.as_ref().map_or(0, |l| l.pending.len() as u64))
+    }
+
+    /// What the file cap measures: a file's snapshot and log, not its images (kept as files of their
+    /// own, never in memory).
+    fn document_bytes(&self, id: &str) -> u64 {
         self.files.get(id).map_or(0, |e| e.bytes + e.log.as_ref().map_or(0, |l| l.pending.len() as u64))
     }
 

@@ -1,3 +1,5 @@
+use figcraft_collab::images::Home;
+
 use super::{
     FORCED_COMPACTION_EVERY, Instant, LOG, LOG_HEADER, Log, MAX_PROBLEMS, META, OpenOptions, RewriteError, SNAPSHOT, Server, Store, Write, disk, fs,
     now, write_json,
@@ -12,7 +14,7 @@ impl Store {
             return Err(why);
         }
         let max = self.cfg.max_file_bytes;
-        let over = |s: &Store| s.bytes(file).saturating_add(n) > max;
+        let over = |s: &Store| s.document_bytes(file).saturating_add(n) > max;
         // A compaction to make room at most once a minute per file (it rewrites the whole file).
         let t = now();
         let may_compact = self.files.get(file).is_some_and(|e| {
@@ -53,7 +55,15 @@ impl Store {
         }
         let dir = self.dir(file);
         let (generation, state) = disk::decode_snapshot(&disk::read_capped(&dir.join(SNAPSHOT), self.snapshot_cap())?)?;
-        let mut server = Server::restore(state, "", self.cfg.core).map_err(|e| format!("the snapshot can't be used: {e}"))?;
+        let images = self.entry(file)?.images.clone();
+        let home = Home::of(images.clone());
+        let mut server = Server::restore_in(state, "", self.cfg.core, home).map_err(|e| format!("the snapshot can't be used: {e}"))?;
+        // A snapshot written with its images inline (before images were kept as files) had them moved
+        // into the images folder just now: it is written again without them, below.
+        let moved = images.take_kept();
+        if moved > 0 {
+            log::info!("file {file}: moved {moved} images out of its snapshot into {}", images.dir().display());
+        }
         let mut issues = Vec::new();
         let mut fresh_log = true;
         let mut kept = 0;
@@ -125,6 +135,7 @@ impl Store {
             log::warn!("{i}");
             self.note(i);
         }
+        fresh_log |= moved > 0;
         server.journaling(true);
         let file_handle = OpenOptions::new().append(true).open(dir.join(LOG));
         let log = match (fresh_log, file_handle) {
