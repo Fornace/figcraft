@@ -46,6 +46,8 @@ impl Home {
 
 /// The most image bytes a joined client keeps in memory.
 const KEPT_BYTES: usize = 256 << 20;
+/// Image requests out at once on one connection.
+pub const IN_FLIGHT: usize = 4;
 
 /// A joined client's copy of the server's image store: what was fetched lately, and the keys
 /// something asked for that aren't here yet. The transport sends the wanted keys to the server
@@ -56,6 +58,8 @@ pub struct Remote {
     /// Bumped whenever bytes arrive, so a drawing that came up empty knows to draw again.
     arrivals: AtomicU64,
     wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Called when a key starts waiting to be asked for (the transport sends the request).
+    pump: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Default)]
@@ -79,7 +83,7 @@ impl std::fmt::Debug for Remote {
 impl Remote {
     pub fn new() -> Arc<Remote> {
         static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
-        Arc::new(Remote { id: NEXT.fetch_add(1, Ordering::Relaxed), state: Mutex::default(), arrivals: AtomicU64::new(0), wake: Mutex::new(None) })
+        Arc::new(Remote { id: NEXT.fetch_add(1, Ordering::Relaxed), state: Mutex::default(), arrivals: AtomicU64::new(0), wake: Mutex::new(None), pump: Mutex::new(None) })
     }
 
     fn lock(&self) -> MutexGuard<'_, RemoteState> {
@@ -91,31 +95,63 @@ impl Remote {
         *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
     }
 
+    /// Call `f` whenever a key starts waiting for the server (to send [`take_wanted`](Self::take_wanted)).
+    pub fn on_wanted(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.pump.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    /// A new connection: what was asked on the old one will not be answered, so ask again.
+    pub fn reset_asked(&self) {
+        let mut s = self.lock();
+        let asked = std::mem::take(&mut s.asked);
+        s.wanted.extend(asked);
+        let any = !s.wanted.is_empty();
+        drop(s);
+        if any {
+            self.notify_wanted();
+        }
+    }
+
+    fn notify_wanted(&self) {
+        if let Some(f) = self.pump.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f();
+        }
+    }
+
     /// How many times bytes arrived.
     pub fn arrivals(&self) -> u64 {
         self.arrivals.load(Ordering::Relaxed)
     }
 
     /// The keys to ask the server for now (each once until it answers or [`forget`](Self::forget)s).
+    /// At most [`IN_FLIGHT`] are out at once; the rest wait for answers.
     pub fn take_wanted(&self) -> Vec<String> {
         let mut s = self.lock();
-        let keys: Vec<String> = std::mem::take(&mut s.wanted).into_iter().collect();
+        let room = IN_FLIGHT.saturating_sub(s.asked.len());
+        let keys: Vec<String> = s.wanted.iter().take(room).cloned().collect();
+        for k in &keys {
+            s.wanted.remove(k);
+        }
         s.asked.extend(keys.iter().cloned());
         keys
     }
 
     /// The server's answer for `key`: its bytes, or `None` when it has none.
     pub fn fulfill(&self, key: &str, bytes: Option<Vec<u8>>) {
-        {
+        let more = {
             let mut s = self.lock();
             s.asked.remove(key);
             if let Some(b) = bytes {
                 Self::insert(&mut s, key, Arc::new(b));
             }
-        }
+            !s.wanted.is_empty()
+        };
         self.arrivals.fetch_add(1, Ordering::Relaxed);
         if let Some(f) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             f();
+        }
+        if more {
+            self.notify_wanted();
         }
     }
 
@@ -149,16 +185,17 @@ impl ImageLoader for Remote {
 
     fn load(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         loop {
-            let blocking = {
+            let (blocking, fresh) = {
                 let mut s = self.lock();
                 if let Some(b) = s.bytes.get(key) {
                     return Some(Arc::clone(b));
                 }
-                if !s.asked.contains(key) {
-                    s.wanted.insert(key.to_string());
-                }
-                s.blocking
+                let fresh = !s.asked.contains(key) && s.wanted.insert(key.to_string());
+                (s.blocking, fresh)
             };
+            if fresh {
+                self.notify_wanted();
+            }
             if !blocking {
                 return None;
             }

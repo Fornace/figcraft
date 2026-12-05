@@ -682,7 +682,8 @@ impl Client {
         let lost = self.pending.iter().filter(|p| p.kind != BatchKind::FollowUp).count();
         let notices = std::mem::take(&mut self.notices);
         let limit = self.history_limit;
-        *self = Client::join(welcome)?;
+        let home = self.confirmed.home().clone();
+        *self = Client::join_in(welcome, home)?;
         self.notices = notices;
         self.history_limit = limit;
         if lost > 0 {

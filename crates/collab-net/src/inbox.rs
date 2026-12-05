@@ -50,6 +50,11 @@ impl Inbox {
         r
     }
 
+    /// Wake the UI without an event (image bytes arrived: draw again).
+    pub fn wake(&self) {
+        (self.wake)();
+    }
+
     pub fn push(&self, e: Event) {
         self.with(|s| {
             if let Event::PeerLeft(id) = &e {

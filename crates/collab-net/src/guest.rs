@@ -46,6 +46,8 @@ enum Cmd {
     Leave,
     /// Try now rather than after the pause under way (reconnecting).
     Retry,
+    /// Some image is wanted: ask the server for it.
+    Pump,
     /// The reader of connection `epoch` got its welcome.
     Welcomed(u64),
     /// Connection `epoch` ended.
@@ -217,6 +219,15 @@ fn supervise(cfg: &GuestConfig, inbox: &Inbox, rx: &Receiver<Cmd>, me: &Sender<C
     let mut was_live = false;
     let mut pending: Option<Presence> = None;
     let mut epoch = 0u64;
+    inbox.push(Event::Store(figcraft_engine::live::RemoteStore(cfg.store.clone())));
+    {
+        let pump = me.clone();
+        let wake = inbox.clone();
+        cfg.store.on_arrival(move || wake.wake());
+        cfg.store.on_wanted(move || {
+            let _ = pump.send(Cmd::Pump);
+        });
+    }
     inbox.push(Event::Status(Status::Connecting));
     loop {
         epoch += 1;
@@ -310,7 +321,10 @@ fn session(
                     *was_live = true;
                     *attempt = 0;
                     out = pending.take().and_then(|p| throttle.offer(p, Instant::now()));
+                    // What was asked on an earlier connection is asked again on this one.
+                    cfg.store.reset_asked();
                 }
+                Ok(Cmd::Pump) => {}
                 Ok(Cmd::Lost(e, o)) if e == epoch => break o,
                 Ok(Cmd::Leave) | Err(RecvTimeoutError::Disconnected) => {
                     leave_paced(&mut writer, &mut paced);
@@ -320,6 +334,15 @@ fn session(
                 // From an earlier connection.
                 Ok(Cmd::Welcomed(_) | Cmd::Lost(..) | Cmd::Retry) => {}
                 Err(RecvTimeoutError::Timeout) => {}
+            }
+            if welcomed {
+                let mut ok = true;
+                for key in cfg.store.take_wanted() {
+                    ok = ok && send(&mut writer, &ClientMsg::FetchImage { key });
+                }
+                if !ok {
+                    break Outcome::Retry("the connection dropped".into());
+                }
             }
             let now = Instant::now();
             let mut sent = true;

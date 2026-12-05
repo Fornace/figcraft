@@ -198,6 +198,7 @@ impl Session {
                 }
                 live.status = st;
             }
+            Event::Store(store) => live.store = Some(store.0),
             Event::Welcome { info, peers } => welcome_in(live, info, peers),
             Event::PeerJoined(p) => {
                 // Someone already here was renamed: no newcomer to announce.
@@ -396,7 +397,11 @@ impl Session {
     /// shared, a guest opens the host's file as a new tab (or gets it again in that tab after a
     /// reconnect).
     pub(super) fn live_welcome(&mut self, id: SessionId, welcome: ServerMsg) {
-        let mut client = match Client::join(welcome) {
+        let home = match self.live.sessions.get(&id).and_then(|l| l.store.clone()) {
+            Some(store) => figcraft_collab::images::Home::of(store),
+            None => figcraft_collab::images::Home::default(),
+        };
+        let mut client = match Client::join_in(welcome, home) {
             Ok(c) => c,
             Err(e) => return self.live_fail(id, format!("Couldn't open the shared file: {e}")),
         };

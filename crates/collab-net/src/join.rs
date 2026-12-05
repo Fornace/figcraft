@@ -46,6 +46,8 @@ pub struct GuestConfig {
     /// Join as the client you were (an app that starts over after a crash): the first hello
     /// carries it, and a server that still knows the id gives it back.
     pub resume: Option<Resume>,
+    /// Where the file's images are fetched into when the server keeps them out of the welcome.
+    pub store: std::sync::Arc<figcraft_collab::images::Remote>,
 }
 
 impl GuestConfig {
@@ -61,6 +63,7 @@ impl GuestConfig {
             attempts: 12,
             round_pause: Duration::from_secs(60),
             resume: None,
+            store: figcraft_collab::images::Remote::new(),
         }
     }
 
@@ -333,6 +336,7 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
             }
             inbox.push(Event::Sync(m));
         }
+        ServerMsg::Image { key, bytes } => cfg.store.fulfill(&key, bytes.map(|b| b.0)),
         ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) => inbox.push(Event::Sync(m)),
         // Checked again by the engine (the host is as untrusted as any peer).
         ServerMsg::Signal { client_id, signal } => inbox.push(Event::Signal(client_id, signal)),

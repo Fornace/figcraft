@@ -296,10 +296,22 @@ pub type SessionId = u64;
 /// The [`SessionId`] of events that aren't about a session (answers to background requests).
 pub const NO_SESSION: SessionId = 0;
 
+/// A joined session's image store ([`figcraft_collab::images::Remote`]), compared by identity.
+#[derive(Clone, Debug)]
+pub struct RemoteStore(pub std::sync::Arc<figcraft_collab::images::Remote>);
+
+impl PartialEq for RemoteStore {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// What happened in a session since the last [`LiveLink::poll`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Status(Status),
+    /// Where this session's image bytes are fetched into on demand (sent once, first).
+    Store(RemoteStore),
     /// Joined, or joined again after a reconnect: who you are and who else is here.
     Welcome {
         info: SessionInfo,
