@@ -27,6 +27,7 @@ pub mod code;
 pub mod delta_snapshot;
 mod diff;
 mod docprops;
+pub mod images;
 pub mod frac;
 mod heap;
 mod history;

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 use fields::FieldDelta;
 
-pub use decode::{decode_delta_snapshot, decode_delta_snapshot_with_budget};
+pub use decode::{decode_delta_snapshot, decode_delta_snapshot_in, decode_delta_snapshot_with_budget};
 pub use encode::encode_delta_snapshot;
 
 /// Wire header magic for [`CatchUp::DeltaSnapshot`](crate::CatchUp::DeltaSnapshot).
@@ -92,7 +92,11 @@ struct WireImage {
     key: String,
     width: u32,
     height: u32,
+    /// Base64; empty in a manifest, which has `len` instead.
+    #[serde(default)]
     bytes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    len: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

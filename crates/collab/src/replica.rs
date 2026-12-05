@@ -7,6 +7,7 @@ use figcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::change::{Change, Json, Prop, Target};
 use crate::frac::{self, FIRST_KEY};
+use crate::images::Home;
 use crate::{Error, docprops};
 
 /// Fractional position keys by node.
@@ -22,6 +23,7 @@ pub const MAX_COORD: f64 = 1e9;
 pub struct Replica {
     doc: Document,
     positions: Positions,
+    home: Home,
 }
 
 /// How strictly [`Replica::apply`] treats a change it can't apply.
@@ -67,14 +69,31 @@ impl Replica {
         }
         doc.published = None;
         doc.take_dirty();
-        Replica { doc, positions }
+        Replica { doc, positions, home: Home::default() }
     }
 
     /// Rebuild a replica from a [`snapshot`](Self::snapshot). It takes the changes, so a large
     /// file's snapshot isn't copied on the way in (#2041): the few that need it (review settings
     /// past the limits) are rewritten in place.
     pub fn from_snapshot(changes: Vec<Change>) -> Result<Replica, Error> {
-        Self::from_snapshot_leaving_out(changes).map(|(r, _, _)| r)
+        Self::from_snapshot_in(changes, Home::default())
+    }
+
+    /// [`from_snapshot`](Self::from_snapshot) with the images kept in `home`: a snapshot with
+    /// manifests needs it.
+    pub fn from_snapshot_in(changes: Vec<Change>, home: Home) -> Result<Replica, Error> {
+        Self::from_snapshot_leaving_out(changes, home).map(|(r, _, _)| r)
+    }
+
+    /// Where this replica's images are kept.
+    pub fn home(&self) -> &Home {
+        &self.home
+    }
+
+    /// This replica with its images kept in `home` from now on.
+    pub fn with_home(mut self, home: Home) -> Replica {
+        self.home = home;
+        self
     }
 
     /// [`from_snapshot`](Self::from_snapshot), and how many image entries it left out: a
@@ -83,9 +102,9 @@ impl Replica {
     /// [`docprops::clamp_snapshot_design_review`]); the last value says whether that happened,
     /// because a session whose settings had to be clamped can no longer replay its saved batches
     /// for clients that resume (they hold the value past the limits).
-    pub(crate) fn from_snapshot_leaving_out(mut changes: Vec<Change>) -> Result<(Replica, usize, bool), Error> {
+    pub(crate) fn from_snapshot_leaving_out(mut changes: Vec<Change>, home: Home) -> Result<(Replica, usize, bool), Error> {
         let _reading = crate::heap::reading();
-        let mut r = Replica { doc: Document::without_pages(""), positions: Positions::new() };
+        let mut r = Replica { doc: Document::without_pages(""), positions: Positions::new(), home };
         let clamped = docprops::clamp_snapshot_design_review(&mut changes);
         let left_out = r.apply_kept(&mut changes, Change::is_image)?;
         if r.doc.pages.is_empty() {
@@ -139,6 +158,16 @@ impl Replica {
         Ok(out)
     }
 
+    /// [`snapshot`](Self::snapshot) with the images as manifests (their sizes, not their bytes):
+    /// what a publish sends after uploading the images one by one.
+    pub fn snapshot_manifest(&self) -> Result<Vec<Change>, Error> {
+        let mut bare = self.clone();
+        bare.doc.images.clear();
+        let mut out = bare.snapshot()?;
+        out.extend(docprops::manifests(&self.doc)?);
+        Ok(out)
+    }
+
     /// The synced document.
     pub fn document(&self) -> &Document {
         &self.doc
@@ -178,7 +207,7 @@ impl Replica {
     }
 
     pub(crate) fn from_parts(doc: Document, positions: Positions) -> Replica {
-        Replica { doc, positions }
+        Replica { doc, positions, home: Home::default() }
     }
 
     /// Where `id` with `key` goes among `siblings` (sorted by `(key, id)`; `id` itself skipped):
@@ -199,7 +228,7 @@ impl Replica {
         self.doc.take_dirty();
         let mut out = Applied::default();
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
-        let mut index = docprops::Index::default();
+        let mut index = docprops::Index::in_home(self.home.clone());
         for c in changes {
             // While a snapshot is applied, on the web the heap grows in large steps instead of
             // page by page ([`crate::heap`]); a live batch doesn't reserve anything.

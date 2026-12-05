@@ -49,9 +49,14 @@ pub const DESIGN_REVIEW: &str = "design-review";
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
 
+/// The word a client puts in its [`Hello::client_version`] when it reads image manifests: an image
+/// entry with its length and no bytes, whose bytes it asks for with [`ClientMsg::FetchImage`] when
+/// something shows the image. A server sends other clients every image inline.
+pub const ASSETS: &str = "assets";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
-    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT}", env!("CARGO_PKG_VERSION"))
+    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {ASSETS}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Whether `client_version` announces `word`.
@@ -72,6 +77,11 @@ pub fn reads_hosting(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`COMMENTS`].
 pub fn reads_comments(client_version: &str) -> bool {
     announces(client_version, COMMENTS)
+}
+
+/// A [`Hello::client_version`] that announces [`ASSETS`].
+pub fn reads_assets(client_version: &str) -> bool {
+    announces(client_version, ASSETS)
 }
 
 /// A [`Hello::client_version`] that announces [`PACKED`].
@@ -995,6 +1005,9 @@ pub enum ClientMsg {
     ResolveTeam(ResolveTeam),
     /// Shared branch actions (only to a server that sent [`ServerMsg::Branches`]).
     Branch(Box<BranchReq>),
+    /// The bytes of image `key` (only from a client that announced [`ASSETS`]):
+    /// [`ServerMsg::Image`].
+    FetchImage { key: String },
 }
 
 /// Server → client.
@@ -1070,6 +1083,9 @@ pub enum ServerMsg {
     Branches(Vec<SharedBranch>),
     /// A shared branch update, sent to clients announcing [`BRANCHES`].
     Branch(Box<BranchEvent>),
+    /// The answer to [`ClientMsg::FetchImage`]: the image's bytes, or `None` when the file has none
+    /// under that key.
+    Image { key: String, bytes: Option<crate::images::Blob> },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

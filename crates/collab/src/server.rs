@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::change::{Change, Entry, Family, Prop, Target};
 use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES, PROTOCOL, Peer, Presence, Processed,
-    Resume, ServerMsg, SharedBranch, Signal, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review, reads_signals,
+    Resume, ServerMsg, SharedBranch, Signal, reads_assets, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review, reads_signals,
 };
+use crate::images::{Blob, Home};
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
 
@@ -120,6 +121,9 @@ pub struct Server {
     /// peer that doesn't announce them can't decode the variant, so the server keeps review
     /// edits out of everything it sends them.
     design_review: BTreeSet<u32>,
+    /// The connected clients that read image manifests ([`crate::message::ASSETS`]): the others
+    /// get every image inline.
+    assets: BTreeSet<u32>,
     /// Who spotlights now (a newcomer is told).
     spotlight: Option<u32>,
     /// Saved history this server restored or replayed left image entries out (or may give a
@@ -130,6 +134,9 @@ pub struct Server {
     /// files pay ~0 ms server CPU while no edit has arrived (#1819).
     delta_cache: Option<(u64, Vec<u8>)>,
 }
+
+/// The most image bytes a peer that doesn't read manifests is sent in one welcome.
+const LEGACY_IMAGE_BYTES: u64 = 512 << 20;
 
 /// The most client ids a session remembers for reconnecting (the oldest disconnected ones go
 /// first; a forgotten client joins as new).
@@ -189,10 +196,18 @@ impl Server {
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
             design_review: BTreeSet::new(),
+            assets: BTreeSet::new(),
             spotlight: None,
             resync: false,
             delta_cache: None,
         }
+    }
+
+    /// This session with its images kept in `home` (a server's files): images added from now on
+    /// move there, and the document holds handles on them.
+    pub fn with_home(mut self, home: Home) -> Server {
+        self.state = self.state.with_home(home);
+        self
     }
 
     /// The session's state, to save (see [`restore`](Self::restore)).
@@ -214,7 +229,13 @@ impl Server {
     /// reconnect with their ids). A log that doesn't lead up to the sequence number is dropped
     /// (clients then catch up with a snapshot).
     pub fn restore(state: SessionState, token: impl Into<String>, limits: Limits) -> Result<Server, Error> {
-        let (replica, left_out, review_clamped) = Replica::from_snapshot_leaving_out(state.snapshot)?;
+        Self::restore_in(state, token, limits, Home::default())
+    }
+
+    /// [`restore`](Self::restore) with the images kept in `home`: a state whose images are
+    /// manifests needs it, and one saved with the images inline moves them there.
+    pub fn restore_in(state: SessionState, token: impl Into<String>, limits: Limits, home: Home) -> Result<Server, Error> {
+        let (replica, left_out, review_clamped) = Replica::from_snapshot_leaving_out(state.snapshot, home)?;
         let mut server = Server::new(replica.document().clone(), token, limits);
         server.state = replica;
         server.session = state.session;
@@ -297,7 +318,9 @@ impl Server {
                 if acc.changes.iter().any(Change::is_image) && self.state.clone().apply_kept(&mut acc.changes, Change::is_image)? > 0 {
                     self.resync = true;
                 }
-                self.accept(acc.author, self.seq, &acc.changes)?;
+                if let Some(m) = self.accept(acc.author, self.seq, &acc.changes)? {
+                    acc.changes = m;
+                }
                 self.issued.entry(acc.author).or_default().note(acc.batch_id, false);
                 self.next_client = self.next_client.max(acc.author.saturating_add(1));
                 self.remember(acc);
@@ -422,21 +445,31 @@ impl Server {
         let floor = self.log.front().map_or(self.seq, |a| a.seq.saturating_sub(1));
         let reads_design_review = reads_design_review(&hello.client_version);
         let reads_delta = reads_delta_snapshot(&hello.client_version);
+        let assets = reads_assets(&hello.client_version);
         let catch_up = match resume {
             Some(r) if !self.resync && r.seq <= self.seq && r.seq >= floor => {
-                CatchUp::Delta(self.log.iter().filter(|a| a.seq > r.seq).cloned().collect())
+                let mut missed: Vec<Accepted> = self.log.iter().filter(|a| a.seq > r.seq).cloned().collect();
+                if !assets {
+                    for a in &mut missed {
+                        a.changes = self.expand(std::mem::take(&mut a.changes)).map_err(|e| refuse(&e.to_string()))?;
+                    }
+                }
+                CatchUp::Delta(missed)
             }
             // Only send the cached delta snapshot to peers that also read `design-review`, since
             // the compressed payload carries the document's review config without per-peer filtering,
             // and only when the document fits within the client decoder's default node cap.
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads_design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
+            _ if assets && reads_delta && reads_design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
                 match self.cached_delta_snapshot() {
                     Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
                     Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
                 }
             }
-            _ => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
+            _ => {
+                let snapshot = self.state.snapshot().map_err(|e| refuse(&e.to_string()))?;
+                CatchUp::Snapshot(if assets { snapshot } else { self.expand_snapshot(snapshot).map_err(|e| refuse(&e.to_string()))? })
+            }
         };
         // A peer that doesn't read the review settings can't decode them: its catch-up carries
         // everything else.
@@ -488,7 +521,31 @@ impl Server {
         } else {
             self.design_review.remove(&id);
         }
+        if assets {
+            self.assets.insert(id);
+        } else {
+            self.assets.remove(&id);
+        }
         Ok((id, outs))
+    }
+
+    /// `changes` with every image manifest replaced by the image's bytes, for a peer that doesn't
+    /// read manifests.
+    fn expand(&self, changes: Vec<Change>) -> Result<Vec<Change>, Error> {
+        Ok(docprops::expanded(self.state.document(), &changes)?.unwrap_or(changes))
+    }
+
+    /// [`expand`](Self::expand) for a whole snapshot: refused when its images are too many bytes
+    /// for one message (such a file needs a current FigCraft).
+    fn expand_snapshot(&self, snapshot: Vec<Change>) -> Result<Vec<Change>, Error> {
+        let bytes: u64 = self.state.document().images.values().map(figcraft_doc::ImageData::byte_len).sum();
+        if bytes > LEGACY_IMAGE_BYTES {
+            return Err(Error::Invalid(format!(
+                "this file has {} MiB of images, too many for this version of FigCraft to open: update FigCraft",
+                bytes >> 20
+            )));
+        }
+        self.expand(snapshot)
     }
 
     /// Whether every connected peer reads the design review settings: then a batch goes out as
@@ -515,6 +572,7 @@ impl Server {
         self.signals.remove(&id);
         self.branches_capable.remove(&id);
         self.design_review.remove(&id);
+        self.assets.remove(&id);
         if self.spotlight == Some(id) {
             self.spotlight = None;
         }
@@ -536,6 +594,7 @@ impl Server {
             ClientMsg::Changes { batch_id, .. } if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) => Vec::new(),
             ClientMsg::Changes { base_seq, batch_id, changes } => {
                 let mut denied = true;
+                let mut changes = changes;
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
@@ -544,6 +603,11 @@ impl Server {
                         self.accept(from, base_seq, &changes)
                     }
                 };
+                let result = result.map(|m| {
+                    if let Some(m) = m {
+                        changes = m;
+                    }
+                });
                 if let Some(p) = self.issued.get_mut(&from) {
                     p.note(batch_id, result.is_err());
                 }
@@ -558,7 +622,10 @@ impl Server {
                         self.note(Journal::Refused { client: from, batch_id });
                         // A refusal for lack of permission costs no repair: the client's confirmed copy
                         // already is the server's state, so the fixes would only repeat it.
-                        let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
+                        let mut fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
+                        if !self.assets.contains(&from) {
+                            fixes = self.expand(fixes).unwrap_or_default();
+                        }
                         vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
                     }
                 }
@@ -590,6 +657,10 @@ impl Server {
             }
             ClientMsg::Ping => vec![Outgoing::To(from, ServerMsg::Pong)],
             ClientMsg::Branch(req) => self.branch_request(from, *req),
+            ClientMsg::FetchImage { key } => {
+                let bytes = self.state.document().images.get(&key).and_then(figcraft_doc::ImageData::bytes).map(|b| Blob(b.as_ref().clone()));
+                vec![Outgoing::To(from, ServerMsg::Image { key, bytes })]
+            }
             ClientMsg::Manage(_)
             | ClientMsg::Admin(_)
             | ClientMsg::OpenLibrary(_)
@@ -609,23 +680,31 @@ impl Server {
     /// settings can't decode them, so it gets the same batch (its seq, batch id and the peer's
     /// own accounting included) with those edits left out and everything else in order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        if !acc.changes.iter().any(Change::is_design_review) || self.everyone_reads_design_review() {
+        let review = acc.changes.iter().any(Change::is_design_review) && !self.everyone_reads_design_review();
+        let manifests = acc.changes.iter().any(|c| matches!(c, Change::Put { entry: Entry::Image(_), value } if value.0.get("len").is_some()));
+        let legacy = manifests && self.peers.keys().any(|id| !self.assets.contains(id));
+        if !review && !legacy {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
         // Every peer hears the batch, even one with nothing left for it: the batch still carries
         // the next sequence number, and a peer that skipped it would reject its next ordinary
         // batch as out of order.
+        let inline = if legacy { self.expand(acc.changes.clone()).ok() } else { None };
         self.peers
             .keys()
             .copied()
             .map(|id| {
-                if self.design_review.contains(&id) || id == acc.author {
-                    Outgoing::To(id, ServerMsg::Changes(acc.clone()))
-                } else {
-                    let mut filtered = acc.clone();
-                    filtered.changes = Change::without_design_review(filtered.changes);
-                    Outgoing::To(id, ServerMsg::Changes(filtered))
+                let mut one = acc.clone();
+                if legacy && !self.assets.contains(&id) {
+                    match &inline {
+                        Some(c) => one.changes.clone_from(c),
+                        None => return Outgoing::To(id, ServerMsg::Refused { reason: "an image of this file can't be sent to this version of FigCraft".into() }),
+                    }
                 }
+                if !(self.design_review.contains(&id) || id == acc.author) {
+                    one.changes = Change::without_design_review(one.changes);
+                }
+                Outgoing::To(id, ServerMsg::Changes(one))
             })
             .collect()
     }
@@ -662,7 +741,9 @@ impl Server {
     }
 
     /// Validate and apply a batch; on success it has the next sequence number.
-    fn accept(&mut self, from: u32, base_seq: u64, changes: &[Change]) -> Result<(), Error> {
+    /// What it logs and relays is `changes`, or those with the images put in them as manifests
+    /// (the bytes went to the image store): returned when it differs.
+    fn accept(&mut self, from: u32, base_seq: u64, changes: &[Change]) -> Result<Option<Vec<Change>>, Error> {
         if changes.len() > self.limits.max_changes {
             return Err(Error::Invalid(format!("{} changes in one batch (at most {})", changes.len(), self.limits.max_changes)));
         }
@@ -699,10 +780,11 @@ impl Server {
                 self.removed.insert(entry);
             }
         }
+        let manifested = docprops::manifested(next.document(), changes)?;
         self.state = next;
         self.seq += 1;
         self.delta_cache = None;
-        Ok(())
+        Ok(manifested)
     }
 
     /// Return the cached compressed delta snapshot for `self.seq`, building it once on cache miss.

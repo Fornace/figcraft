@@ -197,12 +197,17 @@ fn build_meta(doc: &Document) -> Result<WireMeta, Error> {
     use base64::Engine as _;
     let mut images = Vec::with_capacity(doc.images.len());
     for (key, img) in &doc.images {
+        if img.is_remote() {
+            images.push(WireImage { key: key.clone(), width: img.width, height: img.height, bytes: String::new(), len: Some(img.byte_len()) });
+            continue;
+        }
         let bytes = img.bytes().ok_or_else(|| Error::Encode(format!("missing image bytes for '{key}'")))?;
         images.push(WireImage {
             key: key.clone(),
             width: img.width,
             height: img.height,
             bytes: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()),
+            len: None,
         });
     }
     Ok(WireMeta {

@@ -12,6 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::Error;
 use crate::change::{Change, DocProp, Entry, Family, Json};
+use crate::images::Home;
 
 /// An entry of a document-level list that has an id.
 trait Keyed: Clone + PartialEq + Serialize + DeserializeOwned {
@@ -63,10 +64,17 @@ struct List<T: Keyed> {
 /// list would cost the square of that on the thread every session shares.
 #[derive(Default)]
 pub(crate) struct Index {
+    pub(crate) home: Home,
     styles: Option<KeyIndex<String>>,
     comments: Option<KeyIndex<u64>>,
     collections: Option<KeyIndex<String>>,
     variables: Option<KeyIndex<String>>,
+}
+
+impl Index {
+    pub(crate) fn in_home(home: Home) -> Index {
+        Index { home, ..Index::default() }
+    }
 }
 
 /// The position of the first entry with each key in one list, and the list's length when it was
@@ -244,8 +252,13 @@ impl<T: Keyed> List<T> {
 struct ImageValue {
     width: u32,
     height: u32,
-    /// The encoded file (PNG, JPEG…), base64.
+    /// The encoded file (PNG, JPEG…), base64. Empty in a manifest.
+    #[serde(default)]
     bytes: String,
+    /// A manifest (no `bytes`): the encoded file's length. The bytes are in the session's image
+    /// store, fetched when something shows the image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    len: Option<u64>,
 }
 
 /// Largest image side: JPEG and GIF size fields are 16-bit; PNG can claim more, but no
@@ -263,18 +276,132 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// already holds an image can't be given other bytes. A key always names the same bytes
 /// (producers key images by their bytes; the REST importer's placeholder keys always hold the
 /// same grey picture), so nobody can swap the picture under a key someone else added.
-fn image_for(held: Option<&ImageData>, key: &str, value: &Json) -> Result<ImageData, Error> {
+///
+/// A manifest (no bytes) names bytes the session's store holds ([`Home`]); an image put with
+/// its bytes moves into the store when it spills (a server's), and the document then holds a
+/// lazy handle.
+fn image_for(held: Option<&ImageData>, key: &str, value: &Json, home: &Home) -> Result<ImageData, Error> {
+    let v: ImageValue = value.read("image")?;
+    if let Some(len) = v.len.filter(|_| v.bytes.is_empty()) {
+        return manifest_image(held, key, v.width, v.height, len, home);
+    }
     let img = image_of(key, value)?;
-    if held.is_some_and(|old| old.bytes() != img.bytes()) {
-        return Err(Error::Invalid(format!("image: {key} already holds other bytes")));
+    if let Some(old) = held {
+        // A content-hash key is checked against its bytes, so the same key holds the same bytes.
+        let same = if old.is_lazy() && ImageData::claims_content_hash(key) { old.byte_len() == img.byte_len() } else { old.bytes() == img.bytes() };
+        if !same {
+            return Err(Error::Invalid(format!("image: {key} already holds other bytes")));
+        }
+    }
+    let Some(bytes) = img.as_in_memory() else { return Ok(img) };
+    if home.spills() {
+        let store = home.0.as_ref().ok_or_else(|| Error::Invalid("image: no store".into()))?;
+        store.keep(key, bytes).map_err(|e| Error::Invalid(format!("image {key} couldn't be kept: {e}")))?;
+        return home.handle(key, img.byte_len(), img.width, img.height).ok_or_else(|| Error::Invalid("image: no store".into()));
     }
     Ok(img)
 }
 
-/// The JSON value an image entry carries: its size and its encoded bytes in base64.
-fn image_json(img: &ImageData) -> Result<Json, Error> {
+/// The image a manifest names: the store has its bytes (or an image of that size is already
+/// held, which is all a replica without a store can check).
+pub(crate) fn manifest_image(held: Option<&ImageData>, key: &str, width: u32, height: u32, len: u64, home: &Home) -> Result<ImageData, Error> {
+    if !ImageData::is_valid_key(key) {
+        return Err(Error::Invalid(format!("image: {key:?} can't name an image (1–128 letters, digits, - or _)")));
+    }
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(Error::Invalid(format!("image: {}×{} passes the {MAX_IMAGE_SIDE} a side may be", width, height)));
+    }
+    if len > ImageData::MAX_BYTES {
+        return Err(Error::Invalid(format!("image: {len} bytes pass the {} an image may be", ImageData::MAX_BYTES)));
+    }
+    if let Some(old) = held {
+        if old.byte_len() != len {
+            return Err(Error::Invalid(format!("image: {key} already holds other bytes")));
+        }
+        // An image this replica holds itself moves into the store the manifest names.
+        if let (Some(bytes), Some(store)) = (old.as_in_memory(), home.0.as_ref()) {
+            store.keep(key, bytes).map_err(|e| Error::Invalid(format!("image {key} couldn't be kept: {e}")))?;
+            return home.handle(key, len, width, height).ok_or_else(|| Error::Invalid("image: no store".into()));
+        }
+        if home.0.is_none() || old.is_lazy() {
+            if old.width == width && old.height == height {
+                return Ok(old.clone());
+            }
+            return Err(Error::Invalid(format!("image: {key} already holds other bytes")));
+        }
+    }
+    match &home.0 {
+        Some(store) if store.has(key, len) => home.handle(key, len, width, height).ok_or_else(|| Error::Invalid("image: no store".into())),
+        _ => Err(Error::Invalid(format!("image: {key} has no bytes in this session's store"))),
+    }
+}
+
+/// The JSON value an image entry carries: its size and its encoded bytes in base64, or only its
+/// size and length (a manifest) when the bytes live in the session's store.
+pub(crate) fn image_json(img: &ImageData) -> Result<Json, Error> {
+    if img.is_remote() {
+        return Json::of(&ImageValue { width: img.width, height: img.height, bytes: String::new(), len: Some(img.byte_len()) });
+    }
+    image_inline(img)
+}
+
+/// The JSON value of an image with its bytes in base64.
+pub(crate) fn image_inline(img: &ImageData) -> Result<Json, Error> {
     let bytes = img.bytes().ok_or_else(|| Error::Invalid("image bytes unavailable".into()))?;
-    Json::of(&ImageValue { width: img.width, height: img.height, bytes: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()) })
+    Json::of(&ImageValue { width: img.width, height: img.height, bytes: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()), len: None })
+}
+
+/// `changes` with each image entry put with its bytes replaced by a manifest of the image `doc`
+/// now holds under that key (what a server logs and sends peers that read manifests). `None`
+/// when nothing needed it.
+pub(crate) fn manifested(doc: &Document, changes: &[Change]) -> Result<Option<Vec<Change>>, Error> {
+    let inline = |c: &Change| matches!(c, Change::Put { entry: Entry::Image(_), value } if value.0.get("bytes").and_then(|b| b.as_str()).is_some_and(|b| !b.is_empty()));
+    if !changes.iter().any(inline) {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(changes.len());
+    for c in changes {
+        match c {
+            Change::Put { entry: Entry::Image(k), .. } if inline(c) => match doc.images.get(k).filter(|i| i.is_remote()) {
+                Some(img) => out.push(Change::Put { entry: Entry::Image(k.clone()), value: image_json(img)? }),
+                None => out.push(c.clone()),
+            },
+            c => out.push(c.clone()),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `changes` with each image manifest replaced by the image's bytes from `doc` (for a peer that
+/// doesn't read manifests). `None` when there was none.
+pub(crate) fn expanded(doc: &Document, changes: &[Change]) -> Result<Option<Vec<Change>>, Error> {
+    let manifest = |c: &Change| matches!(c, Change::Put { entry: Entry::Image(_), value } if value.0.get("len").is_some());
+    if !changes.iter().any(manifest) {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(changes.len());
+    for c in changes {
+        match c {
+            Change::Put { entry: Entry::Image(k), .. } if manifest(c) => {
+                let img = doc.images.get(k).ok_or_else(|| Error::Invalid(format!("image {k} is gone")))?;
+                out.push(Change::Put { entry: Entry::Image(k.clone()), value: image_inline(img)? });
+            }
+            c => out.push(c.clone()),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The manifests of every image of `doc` (a publish uploads the images on their own and sends
+/// the document with these).
+pub(crate) fn manifests(doc: &Document) -> Result<Vec<Change>, Error> {
+    doc.images
+        .iter()
+        .map(|(k, img)| {
+            let value = Json::of(&ImageValue { width: img.width, height: img.height, bytes: String::new(), len: Some(img.byte_len()) })?;
+            Ok(Change::Put { entry: Entry::Image(k.clone()), value })
+        })
+        .collect()
 }
 
 /// The image a change carries, validated as a collaborator's claim (an invalid entry
@@ -421,7 +548,12 @@ pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<
     COLLECTIONS.diff(a, b, out)?;
     VARIABLES.diff(a, b, out)?;
     diff_map(&a.dev_snapshots, &b.dev_snapshots, |x, y| Arc::ptr_eq(x, y) || x == y, |k| Entry::DevSnapshot(*k), Json::of, out)?;
-    diff_map(&a.images, &b.images, |x, y| x == y, |k| Entry::Image(k.clone()), image_json, out)?;
+    // Images held in a store are the same when their size is: reading them to compare would
+    // fetch every one.
+    let same_image = |x: &ImageData, y: &ImageData| {
+        if x.is_lazy() || y.is_lazy() { x.width == y.width && x.height == y.height && x.byte_len() == y.byte_len() } else { x == y }
+    };
+    diff_map(&a.images, &b.images, same_image, |k| Entry::Image(k.clone()), image_json, out)?;
     diff_map(&a.votes, &b.votes, |x, y| x == y, |k| Entry::Ballot(k.clone()), Json::of, out)?;
     // A timeline belongs to one page: two people setting up different pages both keep their edit.
     diff_map(&a.timelines, &b.timelines, |x, y| x == y, |k| Entry::Timeline(*k), Json::of, out)
@@ -495,7 +627,7 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
                 doc.dev_snapshots.insert(*k, Arc::new(snap));
             }
             Entry::Image(k) => {
-                let img = image_for(doc.images.get(k), k, value)?;
+                let img = image_for(doc.images.get(k), k, value, &index.home)?;
                 doc.images.insert(k.clone(), img);
             }
             Entry::Ballot(k) => {

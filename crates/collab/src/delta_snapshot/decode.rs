@@ -17,7 +17,8 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use super::fields::{FieldDelta, apply_field_delta};
 use super::{DEFAULT_MAX_MATERIALIZED_BYTES, HEADER_LEN, WireMeta, WireRecord, parse_header};
 use crate::Error;
-use crate::docprops::{clamp_design_review_config, validate_image_base64};
+use crate::docprops::{clamp_design_review_config, manifest_image, validate_image_base64};
+use crate::images::Home;
 use crate::frac;
 use crate::replica::{Positions, Replica};
 
@@ -37,9 +38,18 @@ pub fn decode_delta_snapshot(bytes: &[u8], max_bytes: usize, max_nodes: usize) -
     decode_delta_snapshot_with_budget(bytes, max_bytes, max_nodes, DEFAULT_MAX_MATERIALIZED_BYTES)
 }
 
+/// [`decode_delta_snapshot`] with the images kept in `home`: a snapshot of manifests needs it.
+pub fn decode_delta_snapshot_in(bytes: &[u8], max_bytes: usize, max_nodes: usize, home: Home) -> Result<Replica, Error> {
+    decode_with_home(bytes, max_bytes, max_nodes, DEFAULT_MAX_MATERIALIZED_BYTES, home)
+}
+
 /// Decode a compressed `CatchUp::DeltaSnapshot` with an explicit ceiling on estimated
 /// materialized memory, also capped at `max(16 MiB, 64 * declared_bytes)`.
 pub fn decode_delta_snapshot_with_budget(bytes: &[u8], max_bytes: usize, max_nodes: usize, max_materialized_bytes: usize) -> Result<Replica, Error> {
+    decode_with_home(bytes, max_bytes, max_nodes, max_materialized_bytes, Home::default())
+}
+
+fn decode_with_home(bytes: &[u8], max_bytes: usize, max_nodes: usize, max_materialized_bytes: usize, home: Home) -> Result<Replica, Error> {
     let _reading = crate::heap::reading();
     let declared = parse_header(bytes)?;
     if declared > max_bytes {
@@ -58,7 +68,7 @@ pub fn decode_delta_snapshot_with_budget(bytes: &[u8], max_bytes: usize, max_nod
         return Err(Error::Decode(format!("delta snapshot truncated: header declared {declared} bytes, inflated {}", raw.len())));
     }
 
-    stream_decode_wire(&raw, max_nodes, materialized_budget(declared, max_materialized_bytes))
+    stream_decode_wire(&raw, max_nodes, materialized_budget(declared, max_materialized_bytes), home)
 }
 
 fn est_str_map(m: &BTreeMap<String, String>) -> usize {
@@ -131,7 +141,7 @@ pub(super) fn est_deltas_extra_bytes(deltas: &[FieldDelta], vector_sizes: &[usiz
 }
 
 pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
-    let images = meta.images.iter().fold(0usize, |a, i| a.saturating_add(i.key.len()).saturating_add(i.bytes.len()));
+    let images = meta.images.iter().fold(0usize, |a, i| a.saturating_add(i.key.len()).saturating_add(i.bytes.len()).saturating_add(64));
     let comments = meta.comments.iter().fold(0usize, |a, c| {
         let replies = c.replies.iter().fold(0usize, |r, m| r.saturating_add(m.author.len()).saturating_add(m.text.len()).saturating_add(64));
         a.saturating_add(c.first.author.len()).saturating_add(c.first.text.len()).saturating_add(replies).saturating_add(128)
@@ -354,7 +364,7 @@ impl<'de> Visitor<'de> for DeltaWireSeed<'_> {
     }
 }
 
-fn stream_decode_wire(raw: &[u8], max_nodes: usize, max_materialized_bytes: usize) -> Result<Replica, Error> {
+fn stream_decode_wire(raw: &[u8], max_nodes: usize, max_materialized_bytes: usize, home: Home) -> Result<Replica, Error> {
     let mut state = DecodeState::new(max_nodes, max_materialized_bytes);
     let mut de = serde_json::Deserializer::from_slice(raw);
     let res = DeltaWireSeed(&mut state).deserialize(&mut de);
@@ -365,14 +375,14 @@ fn stream_decode_wire(raw: &[u8], max_nodes: usize, max_materialized_bytes: usiz
     de.end().map_err(|e| Error::Decode(format!("delta snapshot trailing data: {e}")))?;
 
     let meta = state.meta.ok_or_else(|| Error::Decode("delta snapshot missing meta".into()))?;
-    apply_meta(&mut state.doc, meta);
+    apply_meta(&mut state.doc, meta, &home);
     relist_pages(&mut state.doc, &state.positions);
     if state.doc.pages.is_empty() {
         return Err(Error::Invalid("a snapshot needs a page".into()));
     }
     state.doc.published = None;
     state.doc.take_dirty();
-    let replica = Replica::from_parts(state.doc, state.positions);
+    let replica = Replica::from_parts(state.doc, state.positions).with_home(home);
     replica.check(&state.touched)?;
     Ok(replica)
 }
@@ -394,7 +404,7 @@ fn insert_decoded_node(doc: &mut Document, positions: &mut Positions, node: Node
     Ok(())
 }
 
-fn apply_meta(doc: &mut Document, mut meta: WireMeta) {
+fn apply_meta(doc: &mut Document, mut meta: WireMeta, home: &Home) {
     doc.name = meta.name;
     doc.kind = meta.kind;
     doc.styles = meta.styles;
@@ -416,7 +426,11 @@ fn apply_meta(doc: &mut Document, mut meta: WireMeta) {
     for wi in meta.images {
         // Leave out images that fail validation or attempt to replace bytes under an existing
         // key, matching legacy `Replica::from_snapshot_leaving_out`.
-        let Ok(img) = validate_image_base64(&wi.key, wi.width, wi.height, &wi.bytes) else {
+        let img = match wi.len.filter(|_| wi.bytes.is_empty()) {
+            Some(len) => manifest_image(None, &wi.key, wi.width, wi.height, len, home),
+            None => validate_image_base64(&wi.key, wi.width, wi.height, &wi.bytes),
+        };
+        let Ok(img) = img else {
             continue;
         };
         if doc.images.get(&wi.key).is_some_and(|old| old.bytes() != img.bytes()) {

@@ -8,6 +8,7 @@ use figcraft_doc::{Document, NodeId};
 
 use crate::change::{Change, Prop};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
+use crate::images::Home;
 use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg};
 use crate::replica::{Mode, Replica};
 use crate::{Diff, Error, NoRecompute, Recompute, diff};
@@ -88,14 +89,20 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
+        Self::join_in(welcome, Home::default())
+    }
+
+    /// [`join`](Self::join) with the document's images kept in `home` (a welcome of manifests
+    /// needs it).
+    pub fn join_in(welcome: ServerMsg, home: Home) -> Result<Client, Error> {
         let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
         let mut confirmed = match catch_up {
-            CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
+            CatchUp::Snapshot(snapshot) => Replica::from_snapshot_in(snapshot, home)?,
             CatchUp::DeltaSnapshot(bytes) => {
                 let limits = crate::Limits::default();
-                crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
+                crate::delta_snapshot::decode_delta_snapshot_in(&bytes, 1 << 30, limits.max_nodes, home)?
             }
             CatchUp::Delta(_) | CatchUp::Packed(_) => {
                 return Err(Error::Protocol("expected a welcome with the document".into()));
@@ -480,6 +487,7 @@ impl Client {
             // Cursor chat, spotlights and what a server says about its hosting are the app's (the
             // transport hands them over).
             ServerMsg::Pong
+            | ServerMsg::Image { .. }
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
             | ServerMsg::Reported { .. }
@@ -615,13 +623,13 @@ impl Client {
                 }
             }
             CatchUp::Snapshot(snapshot) => {
-                let mut confirmed = Replica::from_snapshot(snapshot)?;
+                let mut confirmed = Replica::from_snapshot_in(snapshot, self.confirmed.home().clone())?;
                 confirmed.document_mut().set_client_id(self.id);
                 self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
             }
             CatchUp::DeltaSnapshot(bytes) => {
                 let limits = crate::Limits::default();
-                let mut confirmed = crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?;
+                let mut confirmed = crate::delta_snapshot::decode_delta_snapshot_in(&bytes, 1 << 30, limits.max_nodes, self.confirmed.home().clone())?;
                 confirmed.document_mut().set_client_id(self.id);
                 self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
             }

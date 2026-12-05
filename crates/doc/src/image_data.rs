@@ -38,6 +38,29 @@ pub trait ImageLoader: Send + Sync + std::fmt::Debug {
 
     /// Reopen the backing file after an in-place replacement completes.
     fn reopen_backing_file(&self, _path: &Path) {}
+
+    /// Whether the bytes live on the other side of a collaboration session (a server's file
+    /// store, or a copy of it fetched on demand): such an image travels as a manifest (size and
+    /// key) in snapshots and changes, never as base64 text.
+    fn remote(&self) -> bool {
+        false
+    }
+}
+
+/// A session's image store: the encoded bytes of the images its document names, kept apart from
+/// the document. A collaboration server keeps them as files; a joined client fetches and caches
+/// them on demand.
+pub trait ImageStore: ImageLoader {
+    /// Whether an image put into the document with its bytes (inline) moves into this store, and
+    /// the document then holds only a lazy handle. A client keeps its own pending images in memory.
+    fn spills(&self) -> bool;
+
+    /// Keep `bytes` under `key`. Idempotent: a key holds the same bytes for good.
+    fn keep(&self, key: &str, bytes: &Arc<Vec<u8>>) -> std::io::Result<()>;
+
+    /// Whether the store holds (or can get) `len` bytes under `key`: what a manifest naming it
+    /// needs.
+    fn has(&self, key: &str, len: u64) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +140,11 @@ impl ImageData {
             ImageSource::InMemory(b) => b.len() as u64,
             ImageSource::Lazy { byte_len, .. } => *byte_len,
         }
+    }
+
+    /// Whether the bytes are in a session's remote store ([`ImageLoader::remote`]).
+    pub fn is_remote(&self) -> bool {
+        matches!(&self.source, ImageSource::Lazy { loader, .. } if loader.remote())
     }
 
     /// Whether this image's encoded bytes are held lazily on disk rather than in memory.
